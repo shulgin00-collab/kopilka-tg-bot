@@ -21,7 +21,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -1679,6 +1679,16 @@ async def main() -> None:
     web_runner = await start_web_server(cfg, db)
     try:
         await bot.set_my_commands(COMMANDS)
+        if cfg.web_public_url and cfg.web_public_url.startswith("https://"):
+            try:
+                await bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(
+                        text="Копилка",
+                        web_app=WebAppInfo(url=cfg.web_public_url.rstrip("/") + "/"),
+                    )
+                )
+            except TelegramAPIError as e:
+                log.warning("set_chat_menu_button skipped: %s", e)
         await bot.delete_webhook(drop_pending_updates=False)
         log.info("Бот запущен. Хранилище: %s", cfg.storage_dir)
         await dp.start_polling(bot)
