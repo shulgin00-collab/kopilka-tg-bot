@@ -489,5 +489,13 @@ assert wh_captured["body"]["to"] == "u@example.com"
 assert len(wh_captured["body"]["attachments"]) == 1
 assert wh_captured["body"]["attachments"][0]["filename"] == "wh_sample.zip"
 
+# 14. Проверка полной очистки всех файлов, ссылок и напоминаний (кнопка Очистить всё / /clear)
+before_cnt = len(B.db.list_items(42))
+assert before_cnt > 0
+cleared_cnt, freed_bytes = asyncio.run(B.clear_all_user_items(42))
+assert cleared_cnt == before_cnt and freed_bytes > 0
+assert len(B.db.list_items(42)) == 0
+assert len(B.db.list_reminders(42, pending_only=False)) == 0
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("\nOK: все проверки выполнены")

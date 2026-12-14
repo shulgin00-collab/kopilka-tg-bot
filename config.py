@@ -120,7 +120,7 @@ def load_config() -> Config:
         smtp_ssl=_bool("SMTP_SSL", True),
         smtp_from=_str("SMTP_FROM", smtp_user),
         email_to=_str("EMAIL_TO"),
-        email_max_mb=_int("EMAIL_MAX_MB", 18),
+        email_max_mb=_int("EMAIL_MAX_MB", 24),
         fetch_page_meta=_bool("FETCH_PAGE_META", True),
         save_offline_html=_bool("SAVE_OFFLINE_HTML", True),
         gemini_api_key=_str("GEMINI_API_KEY"),

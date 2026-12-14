@@ -333,6 +333,19 @@ class DB:
     def mark_reminder_sent(self, reminder_id: int) -> None:
         self._write("UPDATE reminders SET sent=1 WHERE id=?", (reminder_id,))
 
+    def clear_user_data(self, user_id: int) -> tuple[list[dict], list[int]]:
+        """Удаляет все материалы и напоминания пользователя, сбрасывает last_digest_id.
+        Возвращает (список удалённых items, список удалённых reminder_id)."""
+        items = self._rows("SELECT * FROM items WHERE user_id=?", (user_id,))
+        rems = self._rows("SELECT id FROM reminders WHERE user_id=?", (user_id,))
+        rem_ids = [int(r["id"]) for r in rems]
+        with self._lock:
+            self._conn.execute("DELETE FROM items WHERE user_id=?", (user_id,))
+            self._conn.execute("DELETE FROM reminders WHERE user_id=?", (user_id,))
+            self._conn.execute("UPDATE users SET last_digest_id=0 WHERE user_id=?", (user_id,))
+            self._conn.commit()
+        return items, rem_ids
+
     def delete_reminder(self, user_id: int, reminder_id: int) -> bool:
         cur = self._write("DELETE FROM reminders WHERE user_id=? AND id=?", (user_id, reminder_id))
         return cur.rowcount > 0

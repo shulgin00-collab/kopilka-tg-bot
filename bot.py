@@ -82,6 +82,7 @@ HELP = """<b>📥 Копилка материалов</b>
 /reminders - активные напоминания
 /ytdl 15 [audio] - скачать видео/аудио по ссылке через yt-dlp
 /del 15 - удалить материал
+/clear - очистить все файлы и ссылки
 /web - ссылка на веб-витрину
 /obsidian - синхронизация базы знаний Obsidian
 
@@ -103,6 +104,7 @@ COMMANDS = [
     BotCommand(command="remind", description="Напомнить о материале"),
     BotCommand(command="web", description="Веб-витрина материалов"),
     BotCommand(command="digest", description="Отправить дайджест на почту"),
+    BotCommand(command="clear", description="Очистить все файлы и ссылки"),
     BotCommand(command="settings", description="Настройки и статистика"),
     BotCommand(command="help", description="Справка"),
 ]
@@ -735,6 +737,7 @@ async def show_menu(m: Message, uid: int):
     kb.button(text="📬 Дайджест сейчас", callback_data="digest")
     if cfg.web_public_url and cfg.web_public_url.lower().startswith("https://"):
         kb.button(text="🌐 Витрина (Mini App)", web_app=WebAppInfo(url=cfg.web_public_url))
+    kb.button(text="🧹 Очистить всё", callback_data="clear:ask")
     kb.adjust(2)
     total = sum(stats.values())
     await m.answer(f"<b>Всего материалов: {total}</b>\nВыберите категорию или действие:", reply_markup=kb.as_markup())
@@ -979,6 +982,61 @@ async def cmd_del(m: Message, command: CommandObject):
     for d in affected_days:
         await sync_obsidian_for_day(m.from_user.id, d)
     await m.answer(f"🗑 Удалено: {', '.join(done)}" if done else "Нечего удалять. Пример: <code>/del 15</code>")
+
+
+async def clear_all_user_items(uid: int) -> tuple[int, int]:
+    """Полностью очищает все файлы, ссылки, заметки и напоминания пользователя."""
+    items, rem_ids = db.clear_user_data(uid)
+    freed = 0
+    affected_days: set[str] = set()
+    for it in items:
+        if it.get("day"):
+            affected_days.add(it["day"])
+        if it.get("path"):
+            p = Path(it["path"])
+            try:
+                if p.exists() and p.is_file():
+                    freed += p.stat().st_size
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            sidecar = p.with_name(p.name + ".txt")
+            try:
+                if sidecar.exists() and sidecar.is_file():
+                    freed += sidecar.stat().st_size
+                    sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for rid in rem_ids:
+        if scheduler and scheduler.get_job(f"rem_{rid}"):
+            scheduler.remove_job(f"rem_{rid}")
+    for d in affected_days:
+        await sync_obsidian_for_day(uid, d)
+    return len(items), freed
+
+
+def _clear_confirm_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✅ Да, удалить всё", callback_data="clear:confirm")
+    kb.button(text="❌ Отмена", callback_data="clear:cancel")
+    kb.adjust(2)
+    return kb.as_markup()
+
+
+@router.message(Command("clear"))
+async def cmd_clear(m: Message):
+    rows = db.stats(m.from_user.id)
+    total = sum(r["cnt"] for r in rows)
+    total_size = sum(r["size"] for r in rows)
+    if total == 0:
+        await m.answer("🧹 Копилка уже пуста.")
+        return
+    await m.answer(
+        f"⚠️ <b>Удалить ВСЕ материалы из Копилки?</b>\n"
+        f"Будут удалены все файлы, ссылки, заметки и напоминания: <b>{total} шт.</b> ({fmt_size(total_size)}).\n"
+        f"Это действие нельзя отменить.",
+        reply_markup=_clear_confirm_kb(),
+    )
 
 
 @router.message(Command("zip"))
@@ -1548,6 +1606,47 @@ async def cb_del_rem(c: CallbackQuery):
     await c.answer("Напоминание отменено")
     try:
         await c.message.edit_text("🗑 Напоминание отменено.")
+    except TelegramAPIError:
+        pass
+
+
+@router.callback_query(F.data == "clear:ask")
+async def cb_clear_ask(c: CallbackQuery):
+    rows = db.stats(c.from_user.id)
+    total = sum(r["cnt"] for r in rows)
+    total_size = sum(r["size"] for r in rows)
+    await c.answer()
+    if total == 0:
+        await c.message.answer("🧹 Копилка уже пуста.")
+        return
+    await c.message.answer(
+        f"⚠️ <b>Удалить ВСЕ материалы из Копилки?</b>\n"
+        f"Будут удалены все файлы, ссылки, заметки и напоминания: <b>{total} шт.</b> ({fmt_size(total_size)}).\n"
+        f"Это действие нельзя отменить.",
+        reply_markup=_clear_confirm_kb(),
+    )
+
+
+@router.callback_query(F.data == "clear:confirm")
+async def cb_clear_confirm(c: CallbackQuery):
+    count, freed = await clear_all_user_items(c.from_user.id)
+    await c.answer("Копилка очищена")
+    text = (
+        f"🧹 Копилка полностью очищена: удалено <b>{count}</b> материалов (освобождено {fmt_size(freed)})."
+        if count
+        else "🧹 Копилка уже была пуста."
+    )
+    try:
+        await c.message.edit_text(text)
+    except TelegramAPIError:
+        await c.message.answer(text)
+
+
+@router.callback_query(F.data == "clear:cancel")
+async def cb_clear_cancel(c: CallbackQuery):
+    await c.answer("Отменено")
+    try:
+        await c.message.edit_text("Очистка отменена.")
     except TelegramAPIError:
         pass
 
