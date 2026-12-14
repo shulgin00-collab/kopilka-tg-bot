@@ -56,7 +56,7 @@ class Config:
     fetch_page_meta: bool = True
     save_offline_html: bool = True
     gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     tesseract_cmd: str | None = None
     obsidian_sync: bool = True
     cloud_public_base_url: str | None = None
@@ -122,7 +122,7 @@ def load_config() -> Config:
         fetch_page_meta=_bool("FETCH_PAGE_META", True),
         save_offline_html=_bool("SAVE_OFFLINE_HTML", True),
         gemini_api_key=_str("GEMINI_API_KEY"),
-        gemini_model=_str("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash",
+        gemini_model=_str("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite",
         tesseract_cmd=_str("TESSERACT_CMD"),
         obsidian_sync=_bool("OBSIDIAN_SYNC", True),
         cloud_public_base_url=_str("CLOUD_PUBLIC_BASE_URL"),
