@@ -1698,6 +1698,31 @@ async def main() -> None:
                 log.info("Gemini API: ключ работает (модель %s)", cfg.gemini_model)
             else:
                 log.warning("Gemini API: проверочный запрос не прошёл - см. предупреждение выше")
+        if cfg.smtp_ready and cfg.smtp_user and cfg.smtp_password:
+            def _smtp_probe() -> str:
+                import smtplib
+                import ssl
+
+                ctx = ssl.create_default_context()
+                if cfg.smtp_ssl:
+                    srv = smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, timeout=15, context=ctx)
+                else:
+                    srv = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=15)
+                    srv.starttls(context=ctx)
+                try:
+                    srv.login(cfg.smtp_user, cfg.smtp_password)
+                finally:
+                    try:
+                        srv.quit()
+                    except Exception:
+                        pass
+                return "ok"
+
+            try:
+                await asyncio.to_thread(_smtp_probe)
+                log.info("SMTP: вход в почту %s выполнен успешно", cfg.smtp_host)
+            except Exception as e:
+                log.warning("SMTP: вход в почту не удался: %s", e)
         log.info("Бот запущен. Хранилище: %s", cfg.storage_dir)
         await dp.start_polling(bot)
     finally:
