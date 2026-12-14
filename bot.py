@@ -1690,6 +1690,14 @@ async def main() -> None:
             except TelegramAPIError as e:
                 log.warning("set_chat_menu_button skipped: %s", e)
         await bot.delete_webhook(drop_pending_updates=False)
+        if cfg.gemini_api_key:
+            from ai_enrich import call_gemini
+
+            probe = await call_gemini(cfg, [{"text": "Ответь одним словом: OK"}], max_output_tokens=16)
+            if probe:
+                log.info("Gemini API: ключ работает (модель %s)", cfg.gemini_model)
+            else:
+                log.warning("Gemini API: проверочный запрос не прошёл - см. предупреждение выше")
         log.info("Бот запущен. Хранилище: %s", cfg.storage_dir)
         await dp.start_polling(bot)
     finally:
