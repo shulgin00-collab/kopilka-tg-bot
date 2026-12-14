@@ -1698,7 +1698,30 @@ async def main() -> None:
                 log.info("Gemini API: ключ работает (модель %s)", cfg.gemini_model)
             else:
                 log.warning("Gemini API: проверочный запрос не прошёл - см. предупреждение выше")
-        if cfg.smtp_ready and cfg.smtp_user and cfg.smtp_password:
+        if cfg.mail_webhook_url:
+            def _webhook_probe() -> str:
+                import json
+                import urllib.request
+
+                req = urllib.request.Request(cfg.mail_webhook_url, method="GET")
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    if resp.status >= 400:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    try:
+                        data = json.loads(raw)
+                        if isinstance(data, dict) and data.get("ok") is False:
+                            raise RuntimeError(data.get("error") or "webhook error")
+                    except json.JSONDecodeError:
+                        pass
+                return "ok"
+
+            try:
+                await asyncio.to_thread(_webhook_probe)
+                log.info("Почта (HTTPS-шлюз): шлюз доступен и готов к отправке")
+            except Exception as e:
+                log.warning("Почта (HTTPS-шлюз): проверка не удалась: %s", e)
+        elif cfg.smtp_ready and cfg.smtp_user and cfg.smtp_password:
             def _smtp_probe() -> str:
                 import smtplib
                 import ssl

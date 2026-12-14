@@ -1,9 +1,13 @@
 """Формирование и отправка дайджеста по электронной почте (с ИИ-сводкой и облачными ссылками)."""
 from __future__ import annotations
 
+import base64
 import html
+import json
 import smtplib
 import ssl
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from email.message import EmailMessage
 from pathlib import Path
@@ -169,7 +173,58 @@ def build_digest(
     return subject, "\n".join(text_lines), "".join(html_parts), attachments, skipped
 
 
+def _send_via_webhook(
+    cfg: Config,
+    to: str,
+    subject: str,
+    text: str,
+    html_body: str,
+    attachments: list[Path],
+) -> None:
+    """Отправляет письмо по HTTPS (порт 443) через Google Apps Script / почтовый webhook."""
+    payload = {
+        "secret": cfg.mail_webhook_secret or "",
+        "to": to,
+        "subject": subject,
+        "text": text,
+        "html": html_body,
+        "attachments": [
+            {
+                "filename": p.name,
+                "mime": "application/zip",
+                "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
+            }
+            for p in attachments
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        cfg.mail_webhook_url or "",
+        data=raw,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            if resp.status >= 400:
+                raise RuntimeError(f"Mail webhook HTTP {resp.status}: {body[:200]}")
+            try:
+                data = json.loads(body)
+                if isinstance(data, dict) and data.get("ok") is False:
+                    raise RuntimeError(data.get("error") or "Mail webhook rejected request")
+            except json.JSONDecodeError:
+                pass
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Mail webhook HTTP {e.code}: {err_body[:200]}") from e
+
+
 def send_mail(cfg: Config, to: str, subject: str, text: str, html_body: str, attachments: list[Path]) -> None:
+    if cfg.mail_webhook_url:
+        _send_via_webhook(cfg, to, subject, text, html_body, attachments)
+        return
+
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = cfg.smtp_from

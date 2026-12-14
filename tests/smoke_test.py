@@ -453,5 +453,41 @@ assert not log_tmp.exists() and (TMP / "test_bot.log.1").exists()
 assert L.is_process_alive(os.getpid()) is True
 assert L.is_process_alive(99999999) is False
 
+# 13. Проверка отправки почты через HTTPS-шлюз (Google Apps Script / Webhook)
+import mailer as M
+
+cfg_wh = load_config()
+object.__setattr__(cfg_wh, "mail_webhook_url", "https://script.google.com/macros/s/test/exec")
+object.__setattr__(cfg_wh, "mail_webhook_secret", "sec_123")
+object.__setattr__(cfg_wh, "smtp_host", None)
+object.__setattr__(cfg_wh, "smtp_from", None)
+assert cfg_wh.smtp_ready is True
+
+wh_captured = {}
+
+class _FakeResp:
+    status = 200
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def read(self):
+        return b'{"ok": true}'
+
+def _fake_urlopen(req, timeout=60):
+    wh_captured["url"] = req.full_url
+    wh_captured["body"] = json.loads(req.data.decode("utf-8"))
+    return _FakeResp()
+
+zip_sample = TMP / "wh_sample.zip"
+zip_sample.write_bytes(b"PK\x03\x04test")
+with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+    M.send_mail(cfg_wh, "u@example.com", "Тема", "Текст", "<b>HTML</b>", [zip_sample])
+assert wh_captured["url"] == "https://script.google.com/macros/s/test/exec"
+assert wh_captured["body"]["secret"] == "sec_123"
+assert wh_captured["body"]["to"] == "u@example.com"
+assert len(wh_captured["body"]["attachments"]) == 1
+assert wh_captured["body"]["attachments"][0]["filename"] == "wh_sample.zip"
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("\nOK: все проверки выполнены")

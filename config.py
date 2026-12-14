@@ -68,6 +68,8 @@ class Config:
     web_port: int = 8088
     web_token: str | None = None
     web_public_url: str | None = None
+    mail_webhook_url: str | None = None
+    mail_webhook_secret: str | None = None
 
     @property
     def tg_download_limit(self) -> int:
@@ -81,7 +83,7 @@ class Config:
 
     @property
     def smtp_ready(self) -> bool:
-        return bool(self.smtp_host and self.smtp_from)
+        return bool(self.mail_webhook_url or (self.smtp_host and self.smtp_from))
 
     @property
     def obsidian_dir(self) -> Path:
@@ -135,4 +137,6 @@ def load_config() -> Config:
         web_token=_str("WEB_TOKEN"),
         web_public_url=_str("WEB_PUBLIC_URL")
         or (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN').strip()}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else None),
+        mail_webhook_url=_str("MAIL_WEBHOOK_URL"),
+        mail_webhook_secret=_str("MAIL_WEBHOOK_SECRET"),
     )
