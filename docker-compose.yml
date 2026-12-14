@@ -1,0 +1,47 @@
+services:
+  collector-bot:
+    build:
+      context: .
+      args:
+        INSTALL_EXTRAS: "true"
+    container_name: kopilka-bot
+    env_file: .env
+    environment:
+      STORAGE_DIR: /data
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: ${WEB_PORT:-8088}
+    volumes:
+      - ./storage:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: kopilka-caddy
+    depends_on:
+      - collector-bot
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      WEB_PORT: ${WEB_PORT:-8088}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+volumes:
+  caddy_data:
+  caddy_config:

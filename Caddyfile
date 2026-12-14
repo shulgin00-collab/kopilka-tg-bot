@@ -1,0 +1,17 @@
+# Автоматический HTTPS (Let's Encrypt) для веб-витрины и Telegram Mini App
+# Переменная DOMAIN задаётся в .env (например: kopilka.example.com или 185-10-20-30.sslip.io)
+
+{$DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy collector-bot:{$WEB_PORT:8088} {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

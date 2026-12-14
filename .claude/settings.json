@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python tests/smoke_test.py)",
+      "Bash(python -m pyflakes *)",
+      "Bash(pip install -r requirements.txt)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./storage/**)"
+    ]
+  }
+}

@@ -1,0 +1,9 @@
+.env
+.env.upload
+.deploy.json
+.venv/
+__pycache__/
+*.pyc
+storage/
+tests/_tmp/
+.claude/settings.local.json

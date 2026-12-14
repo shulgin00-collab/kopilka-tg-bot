@@ -1,0 +1,16 @@
+# Автозапуск на Linux-сервере:
+#   sudo cp collector-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now collector-bot
+[Unit]
+Description=Telegram collector bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/tg-collector
+ExecStart=/opt/tg-collector/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+User=www-data
+
+[Install]
+WantedBy=multi-user.target
