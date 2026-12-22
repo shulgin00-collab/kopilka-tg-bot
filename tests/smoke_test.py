@@ -367,11 +367,23 @@ async def run():
     # Пункт 12: Веб-витрина и Telegram Mini App на aiohttp
     app = create_web_app(B.cfg, B.db)
     async with TestClient(TestServer(app)) as client:
-        # Без токена (если передан неверный) или при внешнем запросе: проверим вход по токену
+        # Без токена (если передан неверный) или при внешнем запросе: проверим вход по токену и тему по умолчанию Windows 11
         resp_ok = await client.get("/?token=secret_test_token&q=титанового")
         assert resp_ok.status == 200
         page_txt = await resp_ok.text()
         assert "Договор.docx" in page_txt and "\u2014" not in page_txt
+        assert "data-theme='win11'" in page_txt and "id='themeSelect'" in page_txt
+
+        # Переключение темы оформления и сохранение в cookie
+        resp_dark = await client.get("/?theme=win11-dark&view=gallery")
+        assert resp_dark.status == 200
+        dark_txt = await resp_dark.text()
+        assert "data-theme='win11-dark'" in dark_txt and "card-placeholder" in dark_txt
+        first_item = B.db.list_items(42)[0]
+        resp_item = await client.get(f"/item/{first_item['id']}")
+        assert resp_item.status == 200
+        item_txt = await resp_item.text()
+        assert "data-theme='win11-dark'" in item_txt and "\u2014" not in item_txt
 
         # JSON API по cookie после входа
         resp_api = await client.get("/api/items?tag=%23учёба")
