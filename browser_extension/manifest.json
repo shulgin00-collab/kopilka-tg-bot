@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Копилка - 1 клик",
+  "version": "1.0.0",
+  "description": "Быстрое сохранение текущей страницы, выделенного текста и заметок в личную Копилку.",
+  "permissions": ["activeTab", "storage", "scripting"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Сохранить в Копилку"
+  }
+}

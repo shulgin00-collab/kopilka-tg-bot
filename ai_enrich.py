@@ -203,3 +203,87 @@ async def summarize_digest_items(items: list[dict], cfg: Config) -> str | None:
         if ai_overview:
             return ai_overview
     return build_local_digest_overview(items)
+
+
+async def auto_tag_item(
+    text: str | None,
+    title_hint: str | None,
+    cfg: Config,
+) -> tuple[list[str], str | None]:
+    """Подбирает 2-4 релевантных #тега и краткую суть через Gemini (с локальным фолбэком)."""
+    source = "\n".join(p.strip() for p in (title_hint or "", text or "") if p and p.strip())
+    if len(source) < 12:
+        return [], None
+
+    if cfg.gemini_api_key:
+        prompt = (
+            "Проанализируй материал и верни строго две строки на русском языке (без длинного тире):\n"
+            "TAGS: 2-4 коротких тега через пробел в формате #слово (нижний регистр, без пробелов внутри тега)\n"
+            "SUMMARY: 1 короткое предложение сути (до 140 символов)\n\n"
+            + source[:8000]
+        )
+        raw = await call_gemini(cfg, [{"text": prompt}], max_output_tokens=160)
+        if raw:
+            tags: list[str] = []
+            summary: str | None = None
+            for line in raw.splitlines():
+                low = line.strip().lower()
+                if low.startswith("tags:"):
+                    found = re.findall(r"#([a-zA-Zа-яА-ЯёЁ][\w\-]{1,28})", line, flags=re.UNICODE)
+                    for t in found:
+                        tag_s = f"#{t.lower()}"
+                        if tag_s not in tags:
+                            tags.append(tag_s)
+                elif low.startswith("summary:"):
+                    s = line.split(":", 1)[1].strip().replace("\u2014", "-")
+                    if s:
+                        summary = s[:200]
+            if tags or summary:
+                return tags[:4], summary
+
+    # Локальный эвристический фолбэк по частым словам
+    stop = {
+        "это", "как", "для", "или", "что", "при", "под", "над", "без", "про", "все", "его",
+        "она", "они", "так", "уже", "есть", "быть", "того", "этого", "через", "после", "перед",
+        "the", "and", "for", "with", "from", "that", "this", "http", "https", "www", "html",
+    }
+    words = [w.lower() for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ]{4,18}", source) if w.lower() not in stop]
+    top = [f"#{w}" for w, _ in Counter(words).most_common(3)]
+    return top, extractive_summary(text, max_len=160)
+
+
+async def ask_knowledge_base(question: str, items: list[dict], cfg: Config) -> str:
+    """Отвечает на вопрос по найденным материалам Копилки (RAG через Gemini с фолбэком)."""
+    q = (question or "").strip()
+    if not q:
+        return "Задайте вопрос, чтобы поискать ответ в Копилке."
+    if not items:
+        return "В Копилке не нашлось подходящих материалов по этому вопросу."
+
+    context_blocks: list[str] = []
+    for it in items[:8]:
+        cat_title = CATEGORIES.get(it["category"], ("Прочее", ""))[0]
+        title = it.get("name") or it.get("url") or f"Заметка #{it['id']}"
+        body = it.get("summary") or it.get("extracted_text") or it.get("text") or it.get("url") or ""
+        body = re.sub(r"\s+", " ", body).strip()[:1400]
+        tags = f" | теги: {it['tags']}" if it.get("tags") else ""
+        context_blocks.append(f"[#{it['id']} | {cat_title} | {it['created_at'][:10]}{tags}] {title}\n{body}")
+
+    if cfg.gemini_api_key:
+        prompt = (
+            "Ты личный ассистент базы знаний «Копилка». Ответь на вопрос пользователя на русском языке, "
+            "опираясь ТОЛЬКО на приведённые фрагменты. Обязательно ссылайся на номера материалов в формате [#ID]. "
+            "Не используй длинное тире, пиши чётко и по делу.\n\n"
+            f"Вопрос: {q}\n\nМатериалы:\n" + "\n\n".join(context_blocks)
+        )
+        ans = await call_gemini(cfg, [{"text": prompt}], max_output_tokens=700)
+        if ans:
+            return ans.replace("\u2014", "-")
+
+    # Фолбэк без API-ключа: структурированная выдача найденных фрагментов
+    lines = [f"Найдено релевантных материалов: {len(items[:5])}"]
+    for it in items[:5]:
+        title = it.get("name") or it.get("url") or f"Заметка #{it['id']}"
+        snippet = re.sub(r"\s+", " ", it.get("summary") or it.get("extracted_text") or it.get("text") or "").strip()[:180]
+        lines.append(f"- [#{it['id']}] {title}" + (f": {snippet}" if snippet else ""))
+    return "\n".join(lines)

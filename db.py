@@ -67,6 +67,9 @@ CREATE TABLE IF NOT EXISTS items (
     extracted_text  TEXT,                      -- текст статьи / PDF / DOCX / XLSX / OCR / расшифровка речи
     summary         TEXT,                      -- краткая выжимка (ИИ или автоаннотация)
     cloud_url       TEXT,                      -- ссылка на файл в облаке
+    is_favorite     INTEGER NOT NULL DEFAULT 0,-- 1 = Избранное
+    is_archived     INTEGER NOT NULL DEFAULT 0,-- 1 = Прочитано / Архив
+    deleted_at      TEXT,                      -- NULL = активен, иначе время переноса в корзину
     created_at      TEXT    NOT NULL,          -- локальное время 'YYYY-MM-DD HH:MM:SS'
     day             TEXT    NOT NULL           -- 'YYYY-MM-DD'
 );
@@ -148,6 +151,9 @@ MIGRATION_COLUMNS: dict[str, str] = {
     "extracted_text": "TEXT",
     "summary": "TEXT",
     "cloud_url": "TEXT",
+    "is_favorite": "INTEGER NOT NULL DEFAULT 0",
+    "is_archived": "INTEGER NOT NULL DEFAULT 0",
+    "deleted_at": "TEXT",
 }
 
 
@@ -225,7 +231,48 @@ class DB:
         self._write("DELETE FROM reminders WHERE user_id=? AND item_id=?", (user_id, item_id))
         self._write("DELETE FROM items WHERE user_id=? AND id=?", (user_id, item_id))
 
-    def list_items(
+    def soft_delete_item(self, user_id: int, item_id: int, deleted_at: str) -> bool:
+        cur = self._write(
+            "UPDATE items SET deleted_at=? WHERE user_id=? AND id=? AND deleted_at IS NULL",
+            (deleted_at, user_id, item_id),
+        )
+        return cur.rowcount > 0
+
+    def restore_item(self, user_id: int, item_id: int) -> bool:
+        cur = self._write(
+            "UPDATE items SET deleted_at=NULL WHERE user_id=? AND id=? AND deleted_at IS NOT NULL",
+            (user_id, item_id),
+        )
+        return cur.rowcount > 0
+
+    def list_trash(self, user_id: int | None = None, older_than: str | None = None) -> list[dict]:
+        where = ["deleted_at IS NOT NULL"]
+        params: list[Any] = []
+        if user_id is not None:
+            where.append("user_id=?")
+            params.append(user_id)
+        if older_than:
+            where.append("deleted_at<=?")
+            params.append(older_than)
+        return self._rows(f"SELECT * FROM items WHERE {' AND '.join(where)} ORDER BY deleted_at DESC", tuple(params))
+
+    def toggle_favorite(self, user_id: int, item_id: int, value: bool | None = None) -> int | None:
+        it = self.get_item(user_id, item_id)
+        if not it:
+            return None
+        new_val = (1 if value else 0) if value is not None else (0 if it.get("is_favorite") else 1)
+        self._write("UPDATE items SET is_favorite=? WHERE user_id=? AND id=?", (new_val, user_id, item_id))
+        return new_val
+
+    def toggle_archive(self, user_id: int, item_id: int, value: bool | None = None) -> int | None:
+        it = self.get_item(user_id, item_id)
+        if not it:
+            return None
+        new_val = (1 if value else 0) if value is not None else (0 if it.get("is_archived") else 1)
+        self._write("UPDATE items SET is_archived=? WHERE user_id=? AND id=?", (new_val, user_id, item_id))
+        return new_val
+
+    def _build_filter_clause(
         self,
         user_id: int,
         *,
@@ -235,11 +282,39 @@ class DB:
         day_to: str | None = None,
         after_id: int | None = None,
         query: str | None = None,
-        limit: int | None = None,
-        newest_first: bool = False,
-    ) -> list[dict]:
+        status: str = "active",
+        extra_filter: str | None = None,
+        today_str: str | None = None,
+        week_ago_str: str | None = None,
+    ) -> tuple[str, list[Any]]:
         where: list[str] = ["user_id=?"]
         params: list[Any] = [user_id]
+        if status == "trash":
+            where.append("deleted_at IS NOT NULL")
+        elif status == "favorites":
+            where.append("deleted_at IS NULL AND is_favorite=1")
+        elif status == "archived":
+            where.append("deleted_at IS NULL AND is_archived=1")
+        elif status == "inbox":
+            where.append("deleted_at IS NULL AND is_archived=0")
+        elif status == "all":
+            pass
+        else:
+            where.append("deleted_at IS NULL")
+
+        if extra_filter == "today" and today_str:
+            where.append("day=?")
+            params.append(today_str)
+        elif extra_filter == "week" and week_ago_str:
+            where.append("day>=?")
+            params.append(week_ago_str)
+        elif extra_filter == "transcribed":
+            where.append("(tg_type IN ('voice','video_note') OR (extracted_text IS NOT NULL AND extracted_text!=''))")
+        elif extra_filter == "large":
+            where.append("COALESCE(size,0) >= 5242880")
+        elif extra_filter == "untagged":
+            where.append("(tags IS NULL OR tags='')")
+
         if category:
             where.append("category=?")
             params.append(category)
@@ -273,21 +348,97 @@ class DB:
             else:
                 where.append(like_clause)
                 params.extend([like_pat] * 8)
-        sql = f"SELECT * FROM items WHERE {' AND '.join(where)} ORDER BY id {'DESC' if newest_first else 'ASC'}"
+        return " AND ".join(where), params
+
+    def list_items(
+        self,
+        user_id: int,
+        *,
+        category: str | None = None,
+        tag: str | None = None,
+        day_from: str | None = None,
+        day_to: str | None = None,
+        after_id: int | None = None,
+        query: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+        newest_first: bool = False,
+        status: str = "active",
+        sort: str | None = None,
+        extra_filter: str | None = None,
+        today_str: str | None = None,
+        week_ago_str: str | None = None,
+    ) -> list[dict]:
+        where_sql, params = self._build_filter_clause(
+            user_id,
+            category=category,
+            tag=tag,
+            day_from=day_from,
+            day_to=day_to,
+            after_id=after_id,
+            query=query,
+            status=status,
+            extra_filter=extra_filter,
+            today_str=today_str,
+            week_ago_str=week_ago_str,
+        )
+        if sort == "oldest":
+            order_sql = "id ASC"
+        elif sort == "size_desc":
+            order_sql = "COALESCE(size,0) DESC, id DESC"
+        elif sort == "name_asc":
+            order_sql = "py_lower(COALESCE(name, url, text, '')) ASC, id DESC"
+        elif sort == "newest":
+            order_sql = "id DESC"
+        else:
+            order_sql = "id DESC" if newest_first else "id ASC"
+
+        sql = f"SELECT * FROM items WHERE {where_sql} ORDER BY {order_sql}"
         if limit:
             sql += f" LIMIT {int(limit)}"
+            if offset > 0:
+                sql += f" OFFSET {int(offset)}"
         return self._rows(sql, tuple(params))
+
+    def count_items(
+        self,
+        user_id: int,
+        *,
+        category: str | None = None,
+        tag: str | None = None,
+        day_from: str | None = None,
+        day_to: str | None = None,
+        query: str | None = None,
+        status: str = "active",
+        extra_filter: str | None = None,
+        today_str: str | None = None,
+        week_ago_str: str | None = None,
+    ) -> int:
+        where_sql, params = self._build_filter_clause(
+            user_id,
+            category=category,
+            tag=tag,
+            day_from=day_from,
+            day_to=day_to,
+            query=query,
+            status=status,
+            extra_filter=extra_filter,
+            today_str=today_str,
+            week_ago_str=week_ago_str,
+        )
+        rows = self._rows(f"SELECT COUNT(*) AS cnt FROM items WHERE {where_sql}", tuple(params))
+        return int(rows[0]["cnt"]) if rows else 0
 
     def find_by_file_unique_id(self, user_id: int, file_unique_id: str) -> dict | None:
         rows = self._rows(
-            "SELECT * FROM items WHERE user_id=? AND file_unique_id=? ORDER BY id ASC LIMIT 1",
+            "SELECT * FROM items WHERE user_id=? AND file_unique_id=? AND deleted_at IS NULL ORDER BY id ASC LIMIT 1",
             (user_id, file_unique_id),
         )
         return rows[0] if rows else None
 
     def find_by_url(self, user_id: int, url: str) -> dict | None:
         rows = self._rows(
-            "SELECT * FROM items WHERE user_id=? AND kind='link' AND py_norm_url(url)=? ORDER BY id ASC LIMIT 1",
+            "SELECT * FROM items WHERE user_id=? AND kind='link' AND deleted_at IS NULL AND py_norm_url(url)=? ORDER BY id ASC LIMIT 1",
             (user_id, normalize_url(url)),
         )
         return rows[0] if rows else None
@@ -295,12 +446,54 @@ class DB:
     def stats(self, user_id: int) -> list[dict]:
         return self._rows(
             "SELECT category, COUNT(*) AS cnt, COALESCE(SUM(size),0) AS size "
-            "FROM items WHERE user_id=? GROUP BY category",
+            "FROM items WHERE user_id=? AND deleted_at IS NULL GROUP BY category",
             (user_id,),
         )
 
+    def get_dashboard_stats(self, user_id: int, today_str: str | None = None, week_ago_str: str | None = None) -> dict[str, Any]:
+        """Сводная статистика для навигации и страницы /stats."""
+        counts_row = self._rows(
+            "SELECT "
+            "SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END) AS active, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_archived=0 THEN 1 ELSE 0 END) AS inbox, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_favorite=1 THEN 1 ELSE 0 END) AS favorites, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_archived=1 THEN 1 ELSE 0 END) AS archived, "
+            "SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS trash, "
+            "COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN size ELSE 0 END), 0) AS total_size, "
+            "SUM(CASE WHEN deleted_at IS NULL AND (tags IS NULL OR tags='') THEN 1 ELSE 0 END) AS untagged, "
+            "SUM(CASE WHEN deleted_at IS NULL AND COALESCE(size,0) >= 5242880 THEN 1 ELSE 0 END) AS large, "
+            "SUM(CASE WHEN deleted_at IS NULL AND (tg_type IN ('voice','video_note') OR (extracted_text IS NOT NULL AND extracted_text!='')) THEN 1 ELSE 0 END) AS transcribed "
+            "FROM items WHERE user_id=?",
+            (user_id,),
+        )[0]
+        by_cat = self.stats(user_id)
+        by_day = self._rows(
+            "SELECT day, COUNT(*) AS cnt, COALESCE(SUM(size),0) AS size "
+            "FROM items WHERE user_id=? AND deleted_at IS NULL GROUP BY day ORDER BY day DESC LIMIT 14",
+            (user_id,),
+        )
+        today_cnt = 0
+        week_cnt = 0
+        if today_str:
+            r = self._rows("SELECT COUNT(*) AS c FROM items WHERE user_id=? AND deleted_at IS NULL AND day=?", (user_id, today_str))
+            today_cnt = int(r[0]["c"]) if r else 0
+        if week_ago_str:
+            r = self._rows("SELECT COUNT(*) AS c FROM items WHERE user_id=? AND deleted_at IS NULL AND day>=?", (user_id, week_ago_str))
+            week_cnt = int(r[0]["c"]) if r else 0
+        return {
+            "counts": {k: int(v or 0) for k, v in counts_row.items()},
+            "today": today_cnt,
+            "week": week_cnt,
+            "by_cat": by_cat,
+            "by_day": list(reversed(by_day)),
+            "top_tags": self.list_tags(user_id)[:25],
+        }
+
     def list_tags(self, user_id: int) -> list[tuple[str, int]]:
-        rows = self._rows("SELECT tags FROM items WHERE user_id=? AND tags IS NOT NULL AND tags!=''", (user_id,))
+        rows = self._rows(
+            "SELECT tags FROM items WHERE user_id=? AND deleted_at IS NULL AND tags IS NOT NULL AND tags!=''",
+            (user_id,),
+        )
         counter: Counter[str] = Counter()
         for r in rows:
             for t in (r["tags"] or "").split():

@@ -21,13 +21,24 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    MenuButtonWebApp,
+    Message,
+    WebAppInfo,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from ai_enrich import ocr_with_gemini, summarize_digest_items, summarize_item_text, transcribe_media
+from ai_enrich import ask_knowledge_base, auto_tag_item, ocr_with_gemini, summarize_digest_items, summarize_item_text, transcribe_media
 from archive import build_zips, extract_member, iter_zip_members, safe_name, unique_path
 from categories import CATEGORIES, categorize, find_category
 from config import MB, Config, load_config
@@ -94,6 +105,9 @@ HELP = """<b>📥 Копилка материалов</b>
 
 COMMANDS = [
     BotCommand(command="menu", description="Категории, теги и витрина"),
+    BotCommand(command="fav", description="Избранные материалы"),
+    BotCommand(command="inbox", description="Входящие (непрочитанные)"),
+    BotCommand(command="ask", description="Спросить Копилку (ИИ-поиск)"),
     BotCommand(command="today", description="Материалы за сегодня"),
     BotCommand(command="day", description="Материалы за дату"),
     BotCommand(command="list", description="Последние материалы"),
@@ -102,6 +116,7 @@ COMMANDS = [
     BotCommand(command="get", description="Получить по ID"),
     BotCommand(command="zip", description="Скачать архивом за период"),
     BotCommand(command="remind", description="Напомнить о материале"),
+    BotCommand(command="trash", description="Корзина (хранение 7 дней)"),
     BotCommand(command="web", description="Веб-витрина материалов"),
     BotCommand(command="digest", description="Отправить дайджест на почту"),
     BotCommand(command="clear", description="Очистить все файлы и ссылки"),
@@ -286,16 +301,20 @@ def item_line(it: dict) -> str:
 
 def item_actions_kb(item_id: int, *, media_dl: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    kb.button(text="⭐", callback_data=f"act:fav:{item_id}")
     kb.button(text="📁 Категория", callback_data=f"act:cat:{item_id}")
     kb.button(text="🏷 Тег", callback_data=f"act:tag:{item_id}")
+    kb.button(text="✨ ИИ-теги", callback_data=f"act:aitag:{item_id}")
+    kb.button(text="✅ Архив", callback_data=f"act:arch:{item_id}")
     kb.button(text="⏰ Напомнить", callback_data=f"act:rem:{item_id}")
-    kb.button(text="🗑 Удалить", callback_data=f"act:del:{item_id}")
+    kb.button(text="🗑 В корзину", callback_data=f"act:del:{item_id}")
+    if cfg.web_public_url and cfg.web_public_url.lower().startswith("https://"):
+        base = cfg.web_public_url.rstrip("/")
+        kb.button(text="🌐 Карточка", web_app=WebAppInfo(url=f"{base}/item/{item_id}"))
     if media_dl and cfg.ytdlp_enabled:
         kb.button(text="🎬 Скачать видео", callback_data=f"ytdl:v:{item_id}")
         kb.button(text="🎧 Скачать аудио", callback_data=f"ytdl:a:{item_id}")
-        kb.adjust(4, 2)
-    else:
-        kb.adjust(4)
+    kb.adjust(4, 4, 2)
     return kb.as_markup()
 
 
@@ -727,13 +746,18 @@ async def cmd_menu(m: Message):
 
 async def show_menu(m: Message, uid: int):
     stats = {r["category"]: r["cnt"] for r in db.stats(uid)}
+    dash = db.get_dashboard_stats(uid)
+    cnts = dash["counts"]
     kb = InlineKeyboardBuilder()
     for key, (title, emoji) in CATEGORIES.items():
         if stats.get(key):
             kb.button(text=f"{emoji} {title} ({stats[key]})", callback_data=f"cat:{key}")
+    kb.button(text=f"⭐ Избранное ({cnts['favorites']})", callback_data="menu:fav")
     kb.button(text="📅 Сегодня", callback_data=f"day:{now_local().date().isoformat()}")
     if db.list_tags(uid):
         kb.button(text="🏷 Все теги", callback_data="tags:all")
+    if cnts["trash"]:
+        kb.button(text=f"🗑 Корзина ({cnts['trash']})", callback_data="menu:trash")
     kb.button(text="📬 Дайджест сейчас", callback_data="digest")
     if cfg.web_public_url and cfg.web_public_url.lower().startswith("https://"):
         kb.button(text="🌐 Витрина (Mini App)", web_app=WebAppInfo(url=cfg.web_public_url))
@@ -741,6 +765,60 @@ async def show_menu(m: Message, uid: int):
     kb.adjust(2)
     total = sum(stats.values())
     await m.answer(f"<b>Всего материалов: {total}</b>\nВыберите категорию или действие:", reply_markup=kb.as_markup())
+
+
+@router.message(Command("fav"))
+async def cmd_fav(m: Message):
+    items = db.list_items(m.from_user.id, status="favorites", newest_first=True, limit=50)
+    if not items:
+        await m.answer("В избранном пока пусто. Нажмите ⭐ под любым материалом.")
+        return
+    await answer_long(m, f"<b>⭐ Избранное ({len(items)}):</b>", [item_line(i) for i in items])
+
+
+@router.message(Command("inbox"))
+async def cmd_inbox(m: Message):
+    items = db.list_items(m.from_user.id, status="inbox", newest_first=True, limit=50)
+    if not items:
+        await m.answer("Входящие пусты - все материалы разобраны!")
+        return
+    await answer_long(m, f"<b>📥 Входящие ({len(items)}):</b>", [item_line(i) for i in items])
+
+
+@router.message(Command("trash"))
+async def cmd_trash(m: Message):
+    items = db.list_trash(m.from_user.id)
+    if not items:
+        await m.answer("🗑 Корзина пуста.")
+        return
+    kb = InlineKeyboardBuilder()
+    for it in items[:6]:
+        kb.button(text=f"↩ Вернуть #{it['id']}", callback_data=f"trash:restore:{it['id']}")
+    kb.button(text="🧹 Очистить корзину", callback_data="trash:empty")
+    kb.adjust(2)
+    await answer_long(
+        m,
+        f"<b>🗑 Корзина ({len(items)}, хранится 7 дней):</b>",
+        [item_line(i) for i in items[:30]],
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.message(Command("ask"))
+async def cmd_ask(m: Message, command: CommandObject):
+    question = (command.args or "").strip()
+    if not question:
+        await m.answer("Задайте вопрос после команды. Пример: <code>/ask какой срок сдачи договора?</code>")
+        return
+    found = db.list_items(m.from_user.id, query=question, limit=8, newest_first=True)
+    if not found:
+        words = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", question)][:4]
+        for w in words:
+            found.extend(db.list_items(m.from_user.id, query=w, limit=4, newest_first=True))
+        seen: set[int] = set()
+        found = [it for it in found if not (it["id"] in seen or seen.add(it["id"]))][:8]
+    ans = await ask_knowledge_base(question, found, cfg)
+    await m.answer(f"<b>✨ Ответ по базе Копилки:</b>\n\n{h(ans)}")
 
 
 @router.message(Command("today"))
@@ -1481,15 +1559,151 @@ async def cb_act_del(c: CallbackQuery):
     if not it:
         await c.answer("Уже удалено", show_alert=False)
         return
-    if it.get("path"):
-        Path(it["path"]).unlink(missing_ok=True)
-    db.delete_item(c.from_user.id, item_id)
+    db.soft_delete_item(c.from_user.id, item_id, now_local().strftime("%Y-%m-%d %H:%M:%S"))
     await sync_obsidian_for_day(c.from_user.id, it["day"])
-    await c.answer("Удалено")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="↩ Восстановить", callback_data=f"trash:restore:{item_id}")
+    await c.answer("Перемещено в корзину")
     try:
-        await c.message.edit_text(f"🗑 Материал <code>{item_id}</code> ({h(it.get('name') or it.get('url') or 'запись')}) удалён.")
+        await c.message.edit_text(
+            f"🗑 Материал <code>{item_id}</code> ({h(it.get('name') or it.get('url') or 'запись')}) перемещён в корзину (хранится 7 дней).",
+            reply_markup=kb.as_markup(),
+        )
     except TelegramAPIError:
-        await c.message.answer(f"🗑 Материал <code>{item_id}</code> удалён.")
+        await c.message.answer(f"🗑 Материал <code>{item_id}</code> перемещён в корзину.", reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("act:fav:"))
+async def cb_act_fav(c: CallbackQuery):
+    item_id = int(c.data.split(":")[2])
+    val = db.toggle_favorite(c.from_user.id, item_id)
+    if val is None:
+        await c.answer("Материал не найден", show_alert=False)
+        return
+    await c.answer("⭐ Добавлено в избранное" if val else "Убрано из избранного")
+
+
+@router.callback_query(F.data.startswith("act:arch:"))
+async def cb_act_arch(c: CallbackQuery):
+    item_id = int(c.data.split(":")[2])
+    val = db.toggle_archive(c.from_user.id, item_id)
+    if val is None:
+        await c.answer("Материал не найден", show_alert=False)
+        return
+    await c.answer("✅ Перенесено в архив" if val else "📥 Возвращено во входящие")
+
+
+@router.callback_query(F.data.startswith("act:aitag:"))
+async def cb_act_aitag(c: CallbackQuery):
+    item_id = int(c.data.split(":")[2])
+    it = db.get_item(c.from_user.id, item_id)
+    if not it:
+        await c.answer("Материал не найден", show_alert=False)
+        return
+    await c.answer("Подбираю теги...")
+    src_txt = it.get("extracted_text") or it.get("text") or it.get("url") or ""
+    new_tags, new_sum = await auto_tag_item(src_txt, it.get("name"), cfg)
+    merged = normalize_tags(" ".join(filter(None, [it.get("tags") or "", " ".join(new_tags)])))
+    upd: dict = {}
+    if merged:
+        upd["tags"] = merged
+    if new_sum and not it.get("summary"):
+        upd["summary"] = new_sum
+    if upd:
+        db.update_item(c.from_user.id, item_id, **upd)
+        await c.message.answer(f"✨ Теги для ID <code>{item_id}</code>: {h(merged or '-')}" + (f"\nКратко: {h(new_sum)}" if new_sum else ""))
+    else:
+        await c.message.answer(f"Для ID <code>{item_id}</code> не удалось подобрать новые теги.")
+
+
+@router.callback_query(F.data.startswith("trash:restore:"))
+async def cb_trash_restore(c: CallbackQuery):
+    item_id = int(c.data.split(":")[2])
+    if db.restore_item(c.from_user.id, item_id):
+        await c.answer("Восстановлено")
+        try:
+            await c.message.edit_text(f"↩ Материал <code>{item_id}</code> восстановлен из корзины.")
+        except TelegramAPIError:
+            pass
+    else:
+        await c.answer("Уже восстановлено или удалено")
+
+
+@router.callback_query(F.data == "trash:empty")
+async def cb_trash_empty(c: CallbackQuery):
+    items = db.list_trash(c.from_user.id)
+    for it in items:
+        if it.get("path"):
+            p = Path(it["path"])
+            p.unlink(missing_ok=True)
+            p.with_suffix(p.suffix + ".txt").unlink(missing_ok=True)
+        db.delete_item(c.from_user.id, it["id"])
+    await c.answer(f"Удалено: {len(items)}")
+    try:
+        await c.message.edit_text(f"🧹 Корзина очищена (удалено навсегда: {len(items)}).")
+    except TelegramAPIError:
+        pass
+
+
+@router.callback_query(F.data == "menu:fav")
+async def cb_menu_fav(c: CallbackQuery):
+    await c.answer()
+    items = db.list_items(c.from_user.id, status="favorites", newest_first=True, limit=50)
+    if not items:
+        await c.message.answer("В избранном пока пусто.")
+        return
+    await answer_long(c.message, f"<b>⭐ Избранное ({len(items)}):</b>", [item_line(i) for i in items])
+
+
+@router.callback_query(F.data == "menu:trash")
+async def cb_menu_trash(c: CallbackQuery):
+    await c.answer()
+    items = db.list_trash(c.from_user.id)
+    if not items:
+        await c.message.answer("🗑 Корзина пуста.")
+        return
+    kb = InlineKeyboardBuilder()
+    for it in items[:6]:
+        kb.button(text=f"↩ Вернуть #{it['id']}", callback_data=f"trash:restore:{it['id']}")
+    kb.button(text="🧹 Очистить корзину", callback_data="trash:empty")
+    kb.adjust(2)
+    await answer_long(c.message, f"<b>🗑 Корзина ({len(items)}):</b>", [item_line(i) for i in items[:30]], reply_markup=kb.as_markup())
+
+
+@router.inline_query()
+async def on_inline_query(iq: InlineQuery):
+    """Inline-режим: @Kopilka00bot <запрос> для быстрой вставки материала в любой чат."""
+    if cfg.allowed_users and iq.from_user.id not in cfg.allowed_users:
+        await iq.answer([], cache_time=5, is_personal=True)
+        return
+    q = (iq.query or "").strip() or None
+    items = db.list_items(iq.from_user.id, query=q, limit=15, newest_first=True)
+    results: list[InlineQueryResultArticle] = []
+    for it in items:
+        cat_title, emoji = CATEGORIES.get(it["category"], ("Прочее", "📦"))
+        title = (it.get("name") or it.get("url") or (it.get("text") or "")[:60] or f"Материал #{it['id']}")[:100]
+        desc = f"{emoji} {cat_title} · {it['created_at'][:10]}" + (f" · {it['tags']}" if it.get("tags") else "")
+        body_parts = [f"<b>{h(title)}</b>"]
+        if it.get("url"):
+            body_parts.append(h(it["url"]))
+        elif it.get("text"):
+            body_parts.append(h(it["text"][:1000]))
+        elif it.get("summary"):
+            body_parts.append(h(it["summary"]))
+        if it.get("tags"):
+            body_parts.append(h(it["tags"]))
+        results.append(
+            InlineQueryResultArticle(
+                id=str(it["id"]),
+                title=title,
+                description=desc[:120],
+                input_message_content=InputTextMessageContent(
+                    message_text="\n".join(body_parts),
+                    parse_mode=ParseMode.HTML,
+                ),
+            )
+        )
+    await iq.answer(results, cache_time=5, is_personal=True)
 
 
 @router.callback_query(F.data.startswith("act:cat:"))
@@ -1733,6 +1947,19 @@ def schedule_user(uid: int, hhmm: str) -> None:
     log.info("digest for %s scheduled at %s", uid, hhmm)
 
 
+def purge_old_trash_sync() -> int:
+    """Удаляет из корзины материалы старше 7 дней."""
+    cutoff = (now_local() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    old = db.list_trash(older_than=cutoff)
+    for it in old:
+        if it.get("path"):
+            p = Path(it["path"])
+            p.unlink(missing_ok=True)
+            p.with_suffix(p.suffix + ".txt").unlink(missing_ok=True)
+        db.delete_item(it["user_id"], it["id"])
+    return len(old)
+
+
 def restore_pending_reminders() -> None:
     for r in db.list_reminders(pending_only=True):
         try:
@@ -1773,6 +2000,13 @@ async def main() -> None:
     for uid in cfg.allowed_users:
         schedule_user(uid, db.get_user(uid, cfg.digest_time)["digest_time"])
     restore_pending_reminders()
+    scheduler.add_job(
+        purge_old_trash_sync,
+        CronTrigger(hour=4, minute=15, timezone=cfg.tz),
+        id="purge_old_trash",
+        replace_existing=True,
+        coalesce=True,
+    )
     scheduler.start()
 
     web_runner = await start_web_server(cfg, db)

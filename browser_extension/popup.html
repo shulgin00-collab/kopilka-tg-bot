@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Копилка</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 14px;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+      background: #f3f3f3;
+      color: #1a1a1a;
+      font-size: 13.5px;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      border-radius: 10px;
+      padding: 14px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+    }
+    h1 { font-size: 16px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; }
+    label { font-size: 12px; color: #5d5d5d; font-weight: 500; }
+    input, textarea {
+      width: 100%;
+      padding: 7px 9px;
+      border: 1px solid rgba(0, 0, 0, 0.16);
+      border-bottom: 2px solid rgba(0, 0, 0, 0.35);
+      border-radius: 6px;
+      font: inherit;
+      background: #ffffff;
+      color: #1a1a1a;
+    }
+    input:focus, textarea:focus { outline: none; border-color: #0067c0; border-bottom: 2px solid #0067c0; }
+    .row { display: flex; gap: 8px; margin-top: 6px; }
+    button {
+      flex: 1;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid rgba(0, 0, 0, 0.16);
+      background: #ffffff;
+      color: #1a1a1a;
+      font: inherit;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.primary { background: #0067c0; border-color: #0067c0; color: #ffffff; }
+    button.primary:hover { background: #1975c5; }
+    .status { margin-top: 9px; font-size: 12.5px; min-height: 18px; color: #0067c0; }
+    details { margin-top: 10px; font-size: 12px; color: #5d5d5d; }
+    summary { cursor: pointer; margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>📥 Сохранить в Копилку</h1>
+    <div class="field">
+      <label>Заголовок</label>
+      <input id="title" type="text" placeholder="Название страницы">
+    </div>
+    <div class="field">
+      <label>Ссылка (URL)</label>
+      <input id="url" type="url" placeholder="https://...">
+    </div>
+    <div class="field">
+      <label>Заметка / выделенный текст</label>
+      <textarea id="text" rows="3" placeholder="Необязательно..."></textarea>
+    </div>
+    <div class="field">
+      <label>Теги</label>
+      <input id="tags" type="text" placeholder="#чтение #работа">
+    </div>
+    <div class="row">
+      <button id="saveBtn" class="primary">Сохранить</button>
+      <button id="openBtn" type="button">Открыть витрину</button>
+    </div>
+    <div id="status" class="status"></div>
+    <details id="cfgDetails">
+      <summary>Настройки сервера и токена</summary>
+      <div class="field">
+        <label>URL Копилки</label>
+        <input id="serverUrl" type="url" placeholder="https://kopilka-bot-production.up.railway.app">
+      </div>
+      <div class="field">
+        <label>WEB_TOKEN</label>
+        <input id="webToken" type="password" placeholder="Токен из команды /web">
+      </div>
+    </details>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

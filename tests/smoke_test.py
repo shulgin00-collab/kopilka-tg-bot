@@ -385,6 +385,47 @@ async def run():
         item_txt = await resp_item.text()
         assert "data-theme='win11-dark'" in item_txt and "\u2014" not in item_txt
 
+        # Новые функции v0.4-v0.6: /stats, CRUD, favorite/archive/trash/restore, bulk, upload, ask, CORS
+        resp_stats = await client.get("/stats")
+        assert resp_stats.status == 200 and "Статистика и хранилище" in (await resp_stats.text())
+
+        r_fav = await client.post(f"/api/items/{first_item['id']}/action", json={"action": "favorite"})
+        assert r_fav.status == 200 and (await r_fav.json())["is_favorite"] == 1
+        r_arch = await client.post(f"/api/items/{first_item['id']}/action", json={"action": "archive"})
+        assert r_arch.status == 200 and (await r_arch.json())["is_archived"] == 1
+        r_upd = await client.post(f"/api/items/{first_item['id']}", json={"tags": "#учёба #важно #проверено"})
+        assert r_upd.status == 200 and "#важно" in (await r_upd.json())["item"]["tags"]
+        r_atag = await client.post(f"/api/items/{first_item['id']}/action", json={"action": "autotag"})
+        assert r_atag.status == 200 and (await r_atag.json())["ok"] is True
+
+        # Корзина (Soft Delete -> Restore)
+        r_tr = await client.post(f"/api/items/{first_item['id']}/action", json={"action": "trash"})
+        assert r_tr.status == 200 and len(B.db.list_trash(42)) == 1
+        r_rs = await client.post(f"/api/items/{first_item['id']}/action", json={"action": "restore"})
+        assert r_rs.status == 200 and len(B.db.list_trash(42)) == 0
+
+        # Загрузка из браузера / расширения Chrome (/api/upload + CORS OPTIONS)
+        r_opt = await client.options("/api/upload", headers={"Origin": "chrome-extension://test"})
+        assert r_opt.status == 204 and "Access-Control-Allow-Origin" in r_opt.headers
+        r_up = await client.post(
+            "/api/upload",
+            json={"url": "https://example.com/win11-guide", "title": "Гайд Win11", "tags": "#дизайн"},
+        )
+        assert r_up.status == 200
+        up_id = (await r_up.json())["id"]
+
+        # Массовые операции (/api/bulk) и RAG-ответ (/api/ask)
+        r_bulk = await client.post("/api/bulk", json={"ids": [up_id], "action": "tag", "value": "#массово"})
+        assert r_bulk.status == 200 and (await r_bulk.json())["affected"] == 1
+        r_ask = await client.post("/api/ask", json={"question": "титанового ВТ6"})
+        assert r_ask.status == 200
+        ask_data = await r_ask.json()
+        assert ask_data["ok"] is True and ask_data["sources"]
+
+        # Валидация manifest.json расширения браузера
+        ext_manifest = json.loads((ROOT / "browser_extension" / "manifest.json").read_text(encoding="utf-8"))
+        assert ext_manifest["manifest_version"] == 3
+
         # JSON API по cookie после входа
         resp_api = await client.get("/api/items?tag=%23учёба")
         assert resp_api.status == 200
