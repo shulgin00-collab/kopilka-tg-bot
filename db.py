@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS items (
     cloud_url       TEXT,                      -- ссылка на файл в облаке
     is_favorite     INTEGER NOT NULL DEFAULT 0,-- 1 = Избранное
     is_archived     INTEGER NOT NULL DEFAULT 0,-- 1 = Прочитано / Архив
+    is_pinned       INTEGER NOT NULL DEFAULT 0,-- 1 = Закреплено сверху
+    collection      TEXT,                      -- пользовательская коллекция / проект
+    note            TEXT,                      -- личные заметки к материалу
+    og_image        TEXT,                      -- URL обложки OpenGraph
+    read_minutes    INTEGER DEFAULT 0,         -- примерное время чтения в минутах
+    embedding       TEXT,                      -- JSON-вектор для семантического поиска
     deleted_at      TEXT,                      -- NULL = активен, иначе время переноса в корзину
     created_at      TEXT    NOT NULL,          -- локальное время 'YYYY-MM-DD HH:MM:SS'
     day             TEXT    NOT NULL           -- 'YYYY-MM-DD'
@@ -92,6 +98,48 @@ CREATE TABLE IF NOT EXISTS reminders (
     sent        INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_reminders_pending ON reminders(sent, remind_at);
+
+CREATE TABLE IF NOT EXISTS highlights (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    item_id     INTEGER NOT NULL,
+    quote       TEXT    NOT NULL,
+    color       TEXT    NOT NULL DEFAULT 'yellow',
+    comment     TEXT,
+    created_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_highlights_item ON highlights(user_id, item_id);
+
+CREATE TABLE IF NOT EXISTS rules (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL,
+    name           TEXT    NOT NULL,
+    match_field    TEXT    NOT NULL DEFAULT 'any',
+    match_pattern  TEXT    NOT NULL,
+    set_category   TEXT,
+    add_tags       TEXT,
+    set_collection TEXT,
+    set_favorite   INTEGER NOT NULL DEFAULT 0,
+    enabled        INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS shares (
+    token       TEXT PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
+    item_id     INTEGER NOT NULL,
+    expires_at  TEXT,
+    created_at  TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rss_feeds (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL,
+    url          TEXT    NOT NULL,
+    title        TEXT,
+    last_guid    TEXT,
+    last_checked TEXT,
+    enabled      INTEGER NOT NULL DEFAULT 1
+);
 """
 
 FTS_SCHEMA = """
@@ -153,6 +201,12 @@ MIGRATION_COLUMNS: dict[str, str] = {
     "cloud_url": "TEXT",
     "is_favorite": "INTEGER NOT NULL DEFAULT 0",
     "is_archived": "INTEGER NOT NULL DEFAULT 0",
+    "is_pinned": "INTEGER NOT NULL DEFAULT 0",
+    "collection": "TEXT",
+    "note": "TEXT",
+    "og_image": "TEXT",
+    "read_minutes": "INTEGER DEFAULT 0",
+    "embedding": "TEXT",
     "deleted_at": "TEXT",
 }
 
@@ -272,6 +326,195 @@ class DB:
         self._write("UPDATE items SET is_archived=? WHERE user_id=? AND id=?", (new_val, user_id, item_id))
         return new_val
 
+    def toggle_pin(self, user_id: int, item_id: int, value: bool | None = None) -> int | None:
+        it = self.get_item(user_id, item_id)
+        if not it:
+            return None
+        new_val = (1 if value else 0) if value is not None else (0 if it.get("is_pinned") else 1)
+        self._write("UPDATE items SET is_pinned=? WHERE user_id=? AND id=?", (new_val, user_id, item_id))
+        return new_val
+
+    def list_collections(self, user_id: int) -> list[tuple[str, int]]:
+        rows = self._rows(
+            "SELECT collection, COUNT(*) AS cnt FROM items "
+            "WHERE user_id=? AND deleted_at IS NULL AND collection IS NOT NULL AND collection!='' "
+            "GROUP BY collection ORDER BY cnt DESC, collection ASC",
+            (user_id,),
+        )
+        return [(r["collection"], int(r["cnt"])) for r in rows]
+
+    # --- хайлайты (цитаты) -----------------------------------------------
+    def add_highlight(
+        self, user_id: int, item_id: int, quote: str, created_at: str, color: str = "yellow", comment: str | None = None
+    ) -> int:
+        c = color if color in ("yellow", "blue", "green", "pink") else "yellow"
+        return self._write(
+            "INSERT INTO highlights (user_id, item_id, quote, color, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, item_id, quote.strip(), c, (comment or "").strip() or None, created_at),
+        ).lastrowid
+
+    def list_highlights(self, user_id: int, item_id: int | None = None) -> list[dict]:
+        if item_id is not None:
+            return self._rows(
+                "SELECT * FROM highlights WHERE user_id=? AND item_id=? ORDER BY id DESC",
+                (user_id, item_id),
+            )
+        return self._rows("SELECT * FROM highlights WHERE user_id=? ORDER BY id DESC LIMIT 200", (user_id,))
+
+    def delete_highlight(self, user_id: int, hl_id: int) -> bool:
+        return self._write("DELETE FROM highlights WHERE user_id=? AND id=?", (user_id, hl_id)).rowcount > 0
+
+    # --- Smart Rules (правила автосортировки) ----------------------------
+    def add_rule(
+        self,
+        user_id: int,
+        name: str,
+        match_field: str,
+        match_pattern: str,
+        *,
+        set_category: str | None = None,
+        add_tags: str | None = None,
+        set_collection: str | None = None,
+        set_favorite: bool = False,
+    ) -> int:
+        mf = match_field if match_field in ("any", "url", "name", "text", "source") else "any"
+        return self._write(
+            "INSERT INTO rules (user_id, name, match_field, match_pattern, set_category, add_tags, set_collection, set_favorite, enabled) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            (
+                user_id,
+                name.strip()[:100],
+                mf,
+                match_pattern.strip()[:200],
+                set_category or None,
+                normalize_tags(add_tags),
+                (set_collection or "").strip()[:80] or None,
+                1 if set_favorite else 0,
+            ),
+        ).lastrowid
+
+    def list_rules(self, user_id: int, enabled_only: bool = False) -> list[dict]:
+        clause = "AND enabled=1" if enabled_only else ""
+        return self._rows(f"SELECT * FROM rules WHERE user_id=? {clause} ORDER BY id ASC", (user_id,))
+
+    def delete_rule(self, user_id: int, rule_id: int) -> bool:
+        return self._write("DELETE FROM rules WHERE user_id=? AND id=?", (user_id, rule_id)).rowcount > 0
+
+    def apply_rules_to_fields(self, user_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+        """Применяет активные Smart Rules к полям нового материала."""
+        rules = self.list_rules(user_id, enabled_only=True)
+        if not rules:
+            return fields
+        out = dict(fields)
+        for r in rules:
+            pat = (r.get("match_pattern") or "").strip().lower()
+            if not pat:
+                continue
+            mf = r.get("match_field") or "any"
+            if mf == "any":
+                hay = " ".join(str(out.get(k) or "") for k in ("name", "url", "text", "source", "extracted_text")).lower()
+            else:
+                hay = str(out.get(mf) or "").lower()
+            if pat not in hay:
+                continue
+            if r.get("set_category"):
+                out["category"] = r["set_category"]
+            if r.get("add_tags"):
+                out["tags"] = normalize_tags(" ".join(filter(None, [out.get("tags") or "", r["add_tags"]])))
+            if r.get("set_collection"):
+                out["collection"] = r["set_collection"]
+            if r.get("set_favorite"):
+                out["is_favorite"] = 1
+        return out
+
+    # --- публичный шаринг ------------------------------------------------
+    def create_share(self, token: str, user_id: int, item_id: int, created_at: str, expires_at: str | None = None) -> str:
+        self._write(
+            "INSERT OR REPLACE INTO shares (token, user_id, item_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+            (token, user_id, item_id, expires_at, created_at),
+        )
+        return token
+
+    def get_share(self, token: str) -> dict | None:
+        rows = self._rows("SELECT * FROM shares WHERE token=?", (token,))
+        return rows[0] if rows else None
+
+    def delete_share(self, user_id: int, token: str) -> bool:
+        return self._write("DELETE FROM shares WHERE user_id=? AND token=?", (user_id, token)).rowcount > 0
+
+    # --- RSS-подписки ----------------------------------------------------
+    def add_rss(self, user_id: int, url: str, title: str | None = None) -> int:
+        return self._write(
+            "INSERT INTO rss_feeds (user_id, url, title, enabled) VALUES (?, ?, ?, 1)",
+            (user_id, url.strip(), (title or "").strip()[:160] or None),
+        ).lastrowid
+
+    def list_rss(self, user_id: int | None = None, enabled_only: bool = False) -> list[dict]:
+        where: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            where.append("user_id=?")
+            params.append(user_id)
+        if enabled_only:
+            where.append("enabled=1")
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        return self._rows(f"SELECT * FROM rss_feeds {clause} ORDER BY id ASC", tuple(params))
+
+    def update_rss_state(self, feed_id: int, *, title: str | None = None, last_guid: str | None = None, last_checked: str | None = None) -> None:
+        upd: dict[str, Any] = {}
+        if title:
+            upd["title"] = title[:160]
+        if last_guid is not None:
+            upd["last_guid"] = last_guid[:300]
+        if last_checked:
+            upd["last_checked"] = last_checked
+        if upd:
+            sets = ", ".join(f"{k}=?" for k in upd)
+            self._write(f"UPDATE rss_feeds SET {sets} WHERE id=?", (*upd.values(), feed_id))
+
+    def delete_rss(self, user_id: int, feed_id: int) -> bool:
+        return self._write("DELETE FROM rss_feeds WHERE user_id=? AND id=?", (user_id, feed_id)).rowcount > 0
+
+    # --- здоровье базы и аудит ------------------------------------------
+    def health_audit(self, user_id: int, storage_dir: Path) -> dict[str, Any]:
+        items = self._rows("SELECT * FROM items WHERE user_id=? AND deleted_at IS NULL", (user_id,))
+        missing_files: list[dict] = []
+        known_paths: set[str] = set()
+        dup_groups: dict[tuple[str, int], list[int]] = {}
+        for it in items:
+            if it.get("path"):
+                p = Path(it["path"])
+                try:
+                    known_paths.add(str(p.resolve()))
+                except OSError:
+                    known_paths.add(str(p))
+                if not p.exists():
+                    missing_files.append({"id": it["id"], "name": it.get("name") or p.name})
+            if it["kind"] == "file" and it.get("name") and (it.get("size") or 0) > 0:
+                key = (it["name"].lower(), int(it["size"]))
+                dup_groups.setdefault(key, []).append(it["id"])
+        duplicates = [{"name": k[0], "size": k[1], "ids": v} for k, v in dup_groups.items() if len(v) > 1]
+
+        orphan_files: list[str] = []
+        user_dir = storage_dir / str(user_id)
+        if user_dir.exists():
+            for fp in user_dir.rglob("*"):
+                if not fp.is_file() or fp.name.endswith(".txt"):
+                    continue
+                try:
+                    res = str(fp.resolve())
+                except OSError:
+                    res = str(fp)
+                if res not in known_paths:
+                    orphan_files.append(str(fp))
+
+        return {
+            "total_active": len(items),
+            "missing_files": missing_files[:50],
+            "duplicates": duplicates[:50],
+            "orphan_files": orphan_files[:50],
+        }
+
     def _build_filter_clause(
         self,
         user_id: int,
@@ -283,6 +526,7 @@ class DB:
         after_id: int | None = None,
         query: str | None = None,
         status: str = "active",
+        collection: str | None = None,
         extra_filter: str | None = None,
         today_str: str | None = None,
         week_ago_str: str | None = None,
@@ -301,6 +545,10 @@ class DB:
             pass
         else:
             where.append("deleted_at IS NULL")
+
+        if collection:
+            where.append("collection=?")
+            params.append(collection)
 
         if extra_filter == "today" and today_str:
             where.append("day=?")
@@ -364,6 +612,7 @@ class DB:
         offset: int = 0,
         newest_first: bool = False,
         status: str = "active",
+        collection: str | None = None,
         sort: str | None = None,
         extra_filter: str | None = None,
         today_str: str | None = None,
@@ -378,20 +627,22 @@ class DB:
             after_id=after_id,
             query=query,
             status=status,
+            collection=collection,
             extra_filter=extra_filter,
             today_str=today_str,
             week_ago_str=week_ago_str,
         )
+        pin_prefix = "is_pinned DESC, " if status != "trash" else ""
         if sort == "oldest":
-            order_sql = "id ASC"
+            order_sql = f"{pin_prefix}id ASC"
         elif sort == "size_desc":
-            order_sql = "COALESCE(size,0) DESC, id DESC"
+            order_sql = f"{pin_prefix}COALESCE(size,0) DESC, id DESC"
         elif sort == "name_asc":
-            order_sql = "py_lower(COALESCE(name, url, text, '')) ASC, id DESC"
+            order_sql = f"{pin_prefix}py_lower(COALESCE(name, url, text, '')) ASC, id DESC"
         elif sort == "newest":
-            order_sql = "id DESC"
+            order_sql = f"{pin_prefix}id DESC"
         else:
-            order_sql = "id DESC" if newest_first else "id ASC"
+            order_sql = f"{pin_prefix}id DESC" if newest_first else "id ASC"
 
         sql = f"SELECT * FROM items WHERE {where_sql} ORDER BY {order_sql}"
         if limit:
@@ -410,6 +661,7 @@ class DB:
         day_to: str | None = None,
         query: str | None = None,
         status: str = "active",
+        collection: str | None = None,
         extra_filter: str | None = None,
         today_str: str | None = None,
         week_ago_str: str | None = None,
@@ -422,6 +674,7 @@ class DB:
             day_to=day_to,
             query=query,
             status=status,
+            collection=collection,
             extra_filter=extra_filter,
             today_str=today_str,
             week_ago_str=week_ago_str,
@@ -487,6 +740,7 @@ class DB:
             "by_cat": by_cat,
             "by_day": list(reversed(by_day)),
             "top_tags": self.list_tags(user_id)[:25],
+            "collections": self.list_collections(user_id),
         }
 
     def list_tags(self, user_id: int) -> list[tuple[str, int]]:
@@ -535,6 +789,8 @@ class DB:
         with self._lock:
             self._conn.execute("DELETE FROM items WHERE user_id=?", (user_id,))
             self._conn.execute("DELETE FROM reminders WHERE user_id=?", (user_id,))
+            self._conn.execute("DELETE FROM highlights WHERE user_id=?", (user_id,))
+            self._conn.execute("DELETE FROM shares WHERE user_id=?", (user_id,))
             self._conn.execute("UPDATE users SET last_digest_id=0 WHERE user_id=?", (user_id,))
             self._conn.commit()
         return items, rem_ids

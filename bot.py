@@ -38,7 +38,16 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from ai_enrich import ask_knowledge_base, auto_tag_item, ocr_with_gemini, summarize_digest_items, summarize_item_text, transcribe_media
+from ai_enrich import (
+    ask_knowledge_base,
+    auto_tag_item,
+    compute_embedding,
+    ocr_with_gemini,
+    semantic_search_items,
+    summarize_digest_items,
+    summarize_item_text,
+    transcribe_media,
+)
 from archive import build_zips, extract_member, iter_zip_members, safe_name, unique_path
 from categories import CATEGORIES, categorize, find_category
 from config import MB, Config, load_config
@@ -46,6 +55,7 @@ from db import DB, extract_tags, normalize_tags
 from extractor import IMAGE_OCR_EXTENSIONS, extract_file_text
 from mailer import build_digest, send_mail
 from obsidian import sync_day_note
+from rss_poller import check_single_feed
 from scraper import fetch_page_snapshot
 from webapp import effective_web_token, start_web_server
 from ytdlp_dl import download_media_url, is_media_url
@@ -107,7 +117,9 @@ COMMANDS = [
     BotCommand(command="menu", description="Категории, теги и витрина"),
     BotCommand(command="fav", description="Избранные материалы"),
     BotCommand(command="inbox", description="Входящие (непрочитанные)"),
+    BotCommand(command="review", description="Быстрый разбор Входящих"),
     BotCommand(command="ask", description="Спросить Копилку (ИИ-поиск)"),
+    BotCommand(command="rss", description="RSS-подписки и авто-сбор"),
     BotCommand(command="today", description="Материалы за сегодня"),
     BotCommand(command="day", description="Материалы за дату"),
     BotCommand(command="list", description="Последние материалы"),
@@ -406,21 +418,23 @@ def save_links(
             dup_ids.append(dup["id"])
             continue
         domain = urlparse(u).netloc.lower().removeprefix("www.") or u
-        saved_ids.append(
-            db.add_item(
-                user_id=uid,
-                kind="link",
-                category="links",
-                name=domain,
-                url=u,
-                text=context,
-                tags=norm_tags,
-                source=source,
-                source_url=source_url,
-                created_at=ts.strftime("%Y-%m-%d %H:%M:%S"),
-                day=ts.strftime("%Y-%m-%d"),
-            )
+        fields = db.apply_rules_to_fields(
+            uid,
+            {
+                "user_id": uid,
+                "kind": "link",
+                "category": "links",
+                "name": domain,
+                "url": u,
+                "text": context,
+                "tags": norm_tags,
+                "source": source,
+                "source_url": source_url,
+                "created_at": ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "day": ts.strftime("%Y-%m-%d"),
+            },
         )
+        saved_ids.append(db.add_item(**fields))
     return saved_ids, dup_ids
 
 
@@ -438,11 +452,19 @@ async def enrich_saved_link(uid: int, item_id: int, url: str, day: str, ts: date
             p = Path(snap["snapshot_path"])
             if p.exists():
                 updates["size"] = p.stat().st_size
+        if snap.get("og_image"):
+            updates["og_image"] = snap["og_image"]
+        if snap.get("read_minutes"):
+            updates["read_minutes"] = int(snap["read_minutes"])
         if snap.get("text"):
             updates["extracted_text"] = snap["text"]
             summary = await summarize_item_text(snap["text"], cfg)
             if summary:
                 updates["summary"] = summary
+            emb = await compute_embedding((snap.get("title") or "") + " " + snap["text"][:3000], cfg)
+            if emb:
+                import json as _json
+                updates["embedding"] = _json.dumps(emb)
         if updates:
             db.update_item(uid, item_id, **updates)
             await sync_obsidian_for_day(uid, day)
@@ -715,6 +737,24 @@ async def on_audio(m: Message):
 @router.message(F.voice)
 async def on_voice(m: Message):
     v = m.voice
+    if (m.caption or "").strip().startswith("?"):
+        tmp_dir = Path(tempfile.mkdtemp())
+        try:
+            vp = tmp_dir / "q.ogg"
+            await m.bot.download(v.file_id, destination=vp, timeout=120)
+            q_txt = await transcribe_media(vp, "audio/ogg", cfg)
+            if not q_txt:
+                await m.reply("Не удалось распознать голосовой вопрос (проверьте GEMINI_API_KEY).")
+                return
+            found = db.list_items(m.from_user.id, query=q_txt, limit=8, newest_first=True)
+            if not found:
+                pool = db.list_items(m.from_user.id, limit=120, newest_first=True)
+                found = await semantic_search_items(q_txt, pool, cfg, top_k=8)
+            ans = await ask_knowledge_base(q_txt, found, cfg)
+            await m.reply(f"🎤 <i>{h(q_txt)}</i>\n\n<b>✨ Ответ Копилки:</b>\n{h(ans)}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return
     await store_file(
         m, v.file_id, f"voice_{now_local():%Y%m%d_%H%M%S}.ogg",
         "audio/ogg", v.file_size, "voice", v.file_unique_id,
@@ -812,13 +852,97 @@ async def cmd_ask(m: Message, command: CommandObject):
         return
     found = db.list_items(m.from_user.id, query=question, limit=8, newest_first=True)
     if not found:
-        words = [w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", question)][:4]
-        for w in words:
-            found.extend(db.list_items(m.from_user.id, query=w, limit=4, newest_first=True))
-        seen: set[int] = set()
-        found = [it for it in found if not (it["id"] in seen or seen.add(it["id"]))][:8]
+        pool = db.list_items(m.from_user.id, limit=120, newest_first=True)
+        found = await semantic_search_items(question, pool, cfg, top_k=8)
     ans = await ask_knowledge_base(question, found, cfg)
     await m.answer(f"<b>✨ Ответ по базе Копилки:</b>\n\n{h(ans)}")
+
+
+def _review_card(uid: int, offset: int = 0) -> tuple[str, InlineKeyboardMarkup | None]:
+    items = db.list_items(uid, status="inbox", newest_first=True, limit=1, offset=max(0, offset))
+    total = db.count_items(uid, status="inbox")
+    if not items:
+        return "🎉 Все входящие материалы разобраны!", None
+    it = items[0]
+    cat_title, emoji = CATEGORIES.get(it["category"], ("Прочее", "📦"))
+    title = it.get("name") or it.get("url") or (it.get("text") or "")[:120] or f"#{it['id']}"
+    snippet = (it.get("summary") or it.get("extracted_text") or it.get("text") or "")[:360]
+    text = (
+        f"<b>📥 Разбор Входящих ({offset + 1}/{total})</b>\n"
+        f"{emoji} <b>{h(cat_title)}</b> · ID <code>{it['id']}</code> · {h(it['created_at'][:16])}\n"
+        f"{h(title)}"
+        + (f"\n\n{h(snippet)}" if snippet else "")
+        + (f"\n🏷 {h(it['tags'])}" if it.get("tags") else "")
+    )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⭐ Избр.", callback_data=f"rev:fav:{it['id']}:{offset}")
+    kb.button(text="📌 Закреп", callback_data=f"rev:pin:{it['id']}:{offset}")
+    kb.button(text="✅ Готово", callback_data=f"rev:arch:{it['id']}:{offset}")
+    kb.button(text="🗑 Корзина", callback_data=f"rev:trash:{it['id']}:{offset}")
+    if offset + 1 < total:
+        kb.button(text="➡ Следующая", callback_data=f"rev:next:{it['id']}:{offset + 1}")
+    kb.adjust(2, 2, 1)
+    return text, kb.as_markup()
+
+
+@router.message(Command("review"))
+async def cmd_review(m: Message):
+    txt, kb = _review_card(m.from_user.id, 0)
+    await m.answer(txt, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("rev:"))
+async def cb_review(c: CallbackQuery):
+    _, act, raw_id, raw_off = c.data.split(":", 3)
+    uid = c.from_user.id
+    item_id, off = int(raw_id), int(raw_off)
+    if act == "fav":
+        val = db.toggle_favorite(uid, item_id)
+        await c.answer("⭐ В избранном" if val else "Убрано из избранного")
+    elif act == "pin":
+        val = db.toggle_pin(uid, item_id)
+        await c.answer("📌 Закреплено" if val else "Откреплено")
+    elif act == "arch":
+        db.toggle_archive(uid, item_id, True)
+        await c.answer("✅ Перенесено в архив")
+    elif act == "trash":
+        db.soft_delete_item(uid, item_id, now_local().strftime("%Y-%m-%d %H:%M:%S"))
+        await c.answer("🗑 В корзине")
+    else:
+        await c.answer()
+    txt, kb = _review_card(uid, off)
+    try:
+        await c.message.edit_text(txt, reply_markup=kb)
+    except TelegramAPIError:
+        await c.message.answer(txt, reply_markup=kb)
+
+
+@router.message(Command("rss"))
+async def cmd_rss(m: Message, command: CommandObject):
+    uid = m.from_user.id
+    args = (command.args or "").strip().split(maxsplit=1)
+    sub = args[0].lower() if args else "list"
+    if sub == "add" and len(args) == 2:
+        fid = db.add_rss(uid, args[1].strip())
+        await m.answer(f"📡 RSS-подписка добавлена (ID <code>{fid}</code>). Проверить сейчас: <code>/rss check</code>")
+        return
+    if sub == "del" and len(args) == 2 and args[1].strip().isdigit():
+        ok = db.delete_rss(uid, int(args[1].strip()))
+        await m.answer("Подписка удалена." if ok else "Подписка не найдена.")
+        return
+    if sub == "check":
+        now = now_local()
+        added = 0
+        for feed in db.list_rss(uid, enabled_only=True):
+            added += await check_single_feed(feed, db, now.strftime("%Y-%m-%d %H:%M:%S"), now.strftime("%Y-%m-%d"))
+        await m.answer(f"📡 Проверка RSS завершена. Новых материалов: <b>{added}</b>.")
+        return
+    feeds = db.list_rss(uid)
+    if not feeds:
+        await m.answer("📡 RSS-подписок пока нет.\nДобавить: <code>/rss add https://habr.com/ru/rss/articles/</code>")
+        return
+    lines = [f"<code>{f['id']}</code> · {h(f.get('title') or f['url'])}\n{h(f['url'])}" for f in feeds]
+    await answer_long(m, f"<b>📡 RSS-подписки ({len(feeds)}):</b>\nУдалить: <code>/rss del ID</code> · Проверить: <code>/rss check</code>\n", lines)
 
 
 @router.message(Command("today"))
@@ -1960,6 +2084,15 @@ def purge_old_trash_sync() -> int:
     return len(old)
 
 
+async def poll_all_rss_feeds() -> None:
+    now = now_local()
+    for feed in db.list_rss(enabled_only=True):
+        try:
+            await check_single_feed(feed, db, now.strftime("%Y-%m-%d %H:%M:%S"), now.strftime("%Y-%m-%d"))
+        except Exception as e:
+            log.debug("RSS scheduled poll error: %s", e)
+
+
 def restore_pending_reminders() -> None:
     for r in db.list_reminders(pending_only=True):
         try:
@@ -2004,6 +2137,13 @@ async def main() -> None:
         purge_old_trash_sync,
         CronTrigger(hour=4, minute=15, timezone=cfg.tz),
         id="purge_old_trash",
+        replace_existing=True,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        poll_all_rss_feeds,
+        CronTrigger(hour="*/2", minute=5, timezone=cfg.tz),
+        id="poll_all_rss_feeds",
         replace_existing=True,
         coalesce=True,
     )

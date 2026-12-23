@@ -387,7 +387,7 @@ async def run():
 
         # Новые функции v0.4-v0.6: /stats, CRUD, favorite/archive/trash/restore, bulk, upload, ask, CORS
         resp_stats = await client.get("/stats")
-        assert resp_stats.status == 200 and "Статистика и хранилище" in (await resp_stats.text())
+        assert resp_stats.status == 200 and "Статистика и здоровье базы" in (await resp_stats.text())
 
         r_fav = await client.post(f"/api/items/{first_item['id']}/action", json={"action": "favorite"})
         assert r_fav.status == 200 and (await r_fav.json())["is_favorite"] == 1
@@ -426,6 +426,62 @@ async def run():
         ext_manifest = json.loads((ROOT / "browser_extension" / "manifest.json").read_text(encoding="utf-8"))
         assert ext_manifest["manifest_version"] == 3
 
+        # Новые функции v0.7-v1.0: Pin, коллекции, хайлайты, Smart Rules, шаринг, RSS, семантика, CSV/MD
+        r_pin = await client.post(f"/api/items/{first_item['id']}/action", json={"action": "pin"})
+        assert r_pin.status == 200 and (await r_pin.json())["is_pinned"] == 1
+        r_col = await client.post(f"/api/items/{first_item['id']}", json={"collection": "Диплом", "note": "Проверить таблицу 2"})
+        assert r_col.status == 200 and (await r_col.json())["item"]["collection"] == "Диплом"
+
+        # Хайлайты
+        r_hl = await client.post(f"/api/items/{first_item['id']}/highlights", json={"quote": "Важная цитата", "color": "blue", "comment": "Идея"})
+        assert r_hl.status == 200
+        hl_id = (await r_hl.json())["id"]
+        assert len(B.db.list_highlights(42, first_item["id"])) == 1
+        r_hld = await client.delete(f"/api/highlights/{hl_id}")
+        assert r_hld.status == 200
+
+        # Smart Rules + срабатывание при загрузке
+        r_rule = await client.post(
+            "/api/rules",
+            json={"name": "Хабр", "match_field": "url", "match_pattern": "habr.com", "add_tags": "#it", "set_collection": "Статьи", "set_favorite": True},
+        )
+        assert r_rule.status == 200
+        rule_id = (await r_rule.json())["id"]
+        r_up2 = await client.post("/api/upload", json={"url": "https://habr.com/ru/articles/999/", "title": "Статья с Хабра"})
+        assert r_up2.status == 200
+        habr_it = B.db.get_item(42, (await r_up2.json())["id"])
+        assert habr_it["collection"] == "Статьи" and habr_it["is_favorite"] == 1 and "#it" in (habr_it["tags"] or "")
+        assert (await client.get("/rules")).status == 200
+        assert (await client.delete(f"/api/rules/{rule_id}")).status == 200
+
+        # Публичный шаринг
+        r_sh = await client.post(f"/api/items/{first_item['id']}/share", json={"hours": 24})
+        assert r_sh.status == 200
+        sh_url = (await r_sh.json())["url"]
+
+        # Семантический поиск, диалоговый RAG (compare), экспорт CSV/MD и RSS
+        r_sem = await client.get("/api/items?q=титанового&semantic=1")
+        assert r_sem.status == 200 and (await r_sem.json())["count"] >= 1
+        r_cmp = await client.post("/api/ask", json={"question": "Сравни", "mode": "compare", "ids": [first_item["id"], habr_it["id"]]})
+        assert r_cmp.status == 200 and (await r_cmp.json())["ok"] is True
+        r_csv = await client.get("/export.csv")
+        assert r_csv.status == 200 and "Kopilka_catalog.csv" in r_csv.headers.get("Content-Disposition", "")
+        r_md = await client.get("/export.md")
+        assert r_md.status == 200 and "# Каталог Копилки" in (await r_md.text())
+        assert (await client.get("/rss")).status == 200
+        r_rss = await client.post("/api/rss", json={"url": "https://example.org/feed.xml", "title": "Test RSS"})
+        assert r_rss.status == 200
+        assert (await client.delete(f"/api/rss/{(await r_rss.json())['id']}")).status == 200
+
+        # Проверка парсера RSS 2.0 и Rich Link Cards (og:image + read_minutes)
+        from rss_poller import parse_feed_xml
+        from scraper import parse_html_full
+
+        ftitle, fentries = parse_feed_xml("<rss><channel><title>Блог</title><item><title>Пост 1</title><link>https://a.ru/1</link><description>Текст</description></item></channel></rss>")
+        assert ftitle == "Блог" and len(fentries) == 1 and fentries[0]["url"] == "https://a.ru/1"
+        _, _, _, og_img, r_min = parse_html_full("<html><head><meta property='og:image' content='/img/c.png'></head><body><p>" + ("слово " * 200) + "</p></body></html>", "https://site.ru/post")
+        assert og_img == "https://site.ru/img/c.png" and r_min >= 1
+
         # JSON API по cookie после входа
         resp_api = await client.get("/api/items?tag=%23учёба")
         assert resp_api.status == 200
@@ -445,9 +501,11 @@ async def run():
         assert f_resp.status == 200
         assert len(await f_resp.read()) == 900_000
 
-        # Выгрузка ZIP через витрину
+        # Выгрузка ZIP через витрину и анонимный доступ по /share/<token>
         z_resp = await anon_client.get("/export.zip?token=secret_test_token&tag=%23учёба")
         assert z_resp.status == 200 and z_resp.content_type == "application/zip"
+        pub_resp = await anon_client.get(sh_url)
+        assert pub_resp.status == 200 and "\u2014" not in (await pub_resp.text())
 
     # Проверка криптографической подписи Telegram Mini App initData
     user_json = json.dumps({"id": 42, "first_name": "Admin"})

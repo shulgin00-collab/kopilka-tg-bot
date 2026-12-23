@@ -38,6 +38,12 @@ ICONS: dict[str, str] = {
     "tag": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2.5 8.3V3.7A1.2 1.2 0 0 1 3.7 2.5h4.6l5.2 5.2a1.2 1.2 0 0 1 0 1.7l-4.1 4.1a1.2 1.2 0 0 1-1.7 0L2.5 8.3z'/><circle cx='5.5' cy='5.5' r='0.9' fill='currentColor'/></svg>",
     "file": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M4 2.2h5.2L12.8 5.8v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1z'/><path d='M9 2.2V6h3.8'/></svg>",
     "back": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5'><path d='M10 3.5L5.5 8l4.5 4.5'/></svg>",
+    "pin": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M9.5 2.5l4 4-2.5 2.5-1.5-.5-3 3 .5 1.5-1 1-3-3 1-1 1.5.5 3-3-.5-1.5 2.5-2.5zM4.5 11.5L2 14'/></svg>",
+    "share": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><circle cx='12' cy='3.5' r='1.7'/><circle cx='4' cy='8' r='1.7'/><circle cx='12' cy='12.5' r='1.7'/><path d='M5.5 7.2l5-2.8m-5 4.4l5 2.8'/></svg>",
+    "rss": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5'><circle cx='3.8' cy='12.2' r='1.2' fill='currentColor'/><path d='M2.8 7.5a5.7 5.7 0 0 1 5.7 5.7M2.8 3.3a9.9 9.9 0 0 1 9.9 9.9'/></svg>",
+    "rules": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2.5 4.5h11M2.5 8h7M2.5 11.5h9'/><circle cx='12' cy='8' r='1.5'/></svg>",
+    "split": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><rect x='2' y='2.5' width='12' height='11' rx='1.2'/><path d='M9.5 2.5v11'/></svg>",
+    "folder": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3V4.2z'/></svg>",
 }
 
 
@@ -935,6 +941,177 @@ h3.sec-title { margin: 14px 0 8px; font-size: 15px; font-weight: 600; }
   table.strict { font-size: 12.5px; }
   table.strict th, table.strict td { padding: 5px 6px; }
 }
+
+/* v0.7-v1.0: Breadcrumbs, Split-View, Lightbox, Command Palette, Masonry, Highlights, Skeletons */
+.breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-bottom: 10px;
+  padding: 0 2px;
+}
+.breadcrumbs a { color: var(--text-muted); text-decoration: none; }
+.breadcrumbs a:hover { color: var(--accent); text-decoration: underline; }
+.breadcrumbs .bc-cur { color: var(--text); font-weight: 600; }
+
+.unread-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+.pin-badge { color: var(--accent); font-weight: 700; margin-right: 4px; }
+.read-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  margin-left: 5px;
+}
+
+.ext-pdf { background: #c42b1c; color: #ffffff; }
+.ext-doc { background: #185abd; color: #ffffff; }
+.ext-xls { background: #107c41; color: #ffffff; }
+.ext-ppt { background: #d24726; color: #ffffff; }
+.ext-aud { background: #7c3aed; color: #ffffff; }
+.ext-zip { background: #4338ca; color: #ffffff; }
+
+.gallery.masonry {
+  display: block;
+  column-count: 4;
+  column-gap: 13px;
+}
+.gallery.masonry.density-large { column-count: 3; }
+.gallery.masonry.density-compact { column-count: 5; }
+.gallery.masonry .card { break-inside: avoid; margin-bottom: 13px; }
+@media (max-width: 1100px) { .gallery.masonry { column-count: 3; } }
+@media (max-width: 740px) { .gallery.masonry { column-count: 2; } }
+@media (max-width: 480px) { .gallery.masonry { column-count: 1; } }
+
+.split-active .content-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 440px;
+  gap: 14px;
+  align-items: start;
+}
+.split-pane {
+  display: none;
+  position: sticky;
+  top: 14px;
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+  background: var(--surface);
+  backdrop-filter: var(--backdrop);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  padding: 16px;
+}
+.split-active .split-pane { display: block; }
+@media (max-width: 1180px) {
+  .split-active .content-grid { grid-template-columns: 1fr; }
+  .split-active .split-pane { display: none; }
+}
+
+.kb-focus { outline: 2px solid var(--accent) !important; outline-offset: -2px; }
+
+/* Lightbox */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 12, 16, 0.9);
+  padding: 20px;
+}
+.lightbox.open { display: flex; }
+.lightbox img { max-width: 92vw; max-height: 82vh; border-radius: 6px; transition: transform 0.12s ease; cursor: zoom-in; }
+.lightbox-bar {
+  position: fixed;
+  top: 14px;
+  right: 18px;
+  display: flex;
+  gap: 8px;
+}
+.lightbox-nav {
+  position: fixed;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 12px 15px;
+  font-size: 20px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.15);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+.lightbox-nav.prev { left: 16px; }
+.lightbox-nav.next { right: 16px; }
+
+/* Command Palette Ctrl+K */
+.cmd-list { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; max-height: 340px; overflow-y: auto; }
+.cmd-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  text-decoration: none;
+  color: var(--text);
+  border: 1px solid transparent;
+  cursor: pointer;
+  background: transparent;
+  text-align: left;
+  width: 100%;
+}
+.cmd-item:hover, .cmd-item.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+/* Highlights */
+.hl-item {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  border-left: 4px solid #e6b800;
+  background: var(--surface-solid);
+  margin-bottom: 8px;
+}
+.hl-item.hl-blue { border-left-color: #0067c0; }
+.hl-item.hl-green { border-left-color: #107c41; }
+.hl-item.hl-pink { border-left-color: #c42b1c; }
+
+/* Skeleton shimmer */
+.skeleton {
+  height: 16px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--border) 25%, var(--accent-soft) 50%, var(--border) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s infinite;
+  margin-bottom: 8px;
+}
+@keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+.toast { display: flex; align-items: center; gap: 10px; }
+.toast .undo-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+}
 """
 
 THEME_HEAD_SCRIPT = (
@@ -987,7 +1164,7 @@ APP_CLIENT_JS = r"""
   const selectedIds = new Set();
   let searchTimer = null;
 
-  function toast(msg) {
+  function toast(msg, undoFn) {
     let host = document.getElementById('toastHost');
     if (!host) {
       host = document.createElement('div');
@@ -997,9 +1174,19 @@ APP_CLIENT_JS = r"""
     }
     const el = document.createElement('div');
     el.className = 'toast';
-    el.textContent = msg;
+    const span = document.createElement('span');
+    span.textContent = msg;
+    el.appendChild(span);
+    if (typeof undoFn === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'undo-btn';
+      btn.textContent = 'Отменить';
+      btn.onclick = () => { el.remove(); undoFn(); };
+      el.appendChild(btn);
+    }
     host.appendChild(el);
-    setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 220); }, 2800);
+    setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 220); }, undoFn ? 5000 : 2800);
   }
   window.kopilkaToast = toast;
 
@@ -1087,12 +1274,17 @@ APP_CLIENT_JS = r"""
       if (action === 'favorite') {
         toast(r.is_favorite ? 'Добавлено в избранное' : 'Убрано из избранного');
         if (btn) btn.classList.toggle('fav-on', !!r.is_favorite);
+      } else if (action === 'pin') {
+        toast(r.is_pinned ? 'Закреплено сверху' : 'Откреплено');
+        setTimeout(() => location.reload(), 300);
       } else if (action === 'archive') {
-        toast(r.is_archived ? 'Перенесено в архив' : 'Возвращено во входящие');
-        setTimeout(() => location.reload(), 300);
+        toast(r.is_archived ? 'Перенесено в архив' : 'Возвращено во входящие', () => itemAction(id, 'archive'));
+        setTimeout(() => location.reload(), 1200);
       } else if (action === 'trash') {
-        toast('Перемещено в корзину');
-        setTimeout(() => location.reload(), 300);
+        toast('Перемещено в корзину', () => itemAction(id, 'restore'));
+        const row = document.querySelector('[data-item-row="' + id + '"]');
+        if (row) row.style.opacity = '0.35';
+        setTimeout(() => location.reload(), 1600);
       } else if (action === 'restore') {
         toast('Восстановлено из корзины');
         setTimeout(() => location.reload(), 300);
@@ -1140,21 +1332,26 @@ APP_CLIENT_JS = r"""
   }
 
   window.openQuickLook = async function(id) {
+    const splitOn = document.body.classList.contains('split-active') && window.innerWidth > 1180;
+    const splitPane = document.getElementById('splitPane');
     const bd = document.getElementById('drawerBackdrop');
-    const body = document.getElementById('drawerBody');
+    const body = splitOn && splitPane ? splitPane : document.getElementById('drawerBody');
     const title = document.getElementById('drawerTitle');
-    if (!bd || !body) { location.href = '/item/' + id; return; }
-    title.textContent = 'Загрузка #' + id + '...';
-    body.innerHTML = '<div class="sub">Загружаем материал...</div>';
-    bd.classList.add('open');
+    if (!body) { location.href = '/item/' + id; return; }
+    if (!splitOn && bd) {
+      if (title) title.textContent = 'Загрузка #' + id + '...';
+      bd.classList.add('open');
+    }
+    body.innerHTML = '<div class="skeleton" style="width:70%"></div><div class="skeleton" style="width:95%"></div><div class="skeleton" style="width:55%"></div>';
     try {
       const it = await api('/api/items/' + id);
-      title.textContent = (it.name || it.url || ('Материал #' + it.id));
+      const heading = (it.name || it.url || ('Материал #' + it.id));
+      if (!splitOn && title) title.textContent = heading;
       let media = '';
       if (it.file_exists) {
         const ext = (it.ext || '').toLowerCase();
         if (it.category === 'images') {
-          media = '<div class="media-box"><img class="preview-img" src="/file/' + it.id + '" alt=""></div>';
+          media = '<div class="media-box"><img class="preview-img" src="/file/' + it.id + '" alt="" onclick="openLightbox(\'/file/' + it.id + '\')" style="cursor:zoom-in"></div>';
         } else if (ext === '.pdf') {
           media = '<div class="media-box"><iframe class="pdf-frame" src="/file/' + it.id + '"></iframe></div>';
         } else if (['.mp3','.ogg','.oga','.wav','.m4a','.flac','.opus'].includes(ext) || it.tg_type === 'voice') {
@@ -1162,40 +1359,53 @@ APP_CLIENT_JS = r"""
         } else if (['.mp4','.webm','.mov','.mkv'].includes(ext) || it.tg_type === 'video_note') {
           media = '<div class="media-box"><video class="media-player" controls src="/file/' + it.id + '"></video></div>';
         }
+      } else if (it.og_image) {
+        media = '<div class="media-box"><img class="preview-img" src="' + esc(it.og_image) + '" alt=""></div>';
       }
       const catOpts = (state.categories || []).map(c =>
         '<option value="' + esc(c[0]) + '"' + (c[0] === it.category ? ' selected' : '') + '>' + esc(c[2] + ' ' + c[1]) + '</option>'
       ).join('');
       const fullText = it.extracted_text || it.text || '';
       const sumHtml = it.summary ? '<div class="callout"><b>Кратко:</b> ' + esc(it.summary) + '</div>' : '';
+      const splitHead = splitOn ? '<h2 style="margin:0 0 8px;font-size:16.5px">' + esc(heading) + '</h2>' : '';
       const actionsHtml =
         '<div class="actions-row">' +
         '<a class="btn btn-primary" href="/item/' + it.id + '">Полная карточка</a>' +
         (it.url ? '<a class="btn" href="' + esc(it.url) + '" target="_blank" rel="noopener">Оригинал</a>' : '') +
         (it.file_exists ? '<a class="btn" href="/file/' + it.id + '?dl=1">Скачать</a>' : '') +
+        '<button type="button" class="btn" onclick="itemAction(' + it.id + ',\'pin\')">' + (it.is_pinned ? 'Открепить' : 'Закрепить') + '</button>' +
         '<button type="button" class="btn" onclick="itemAction(' + it.id + ',\'favorite\',this)">' + (it.is_favorite ? '★ В избранном' : '☆ Избранное') + '</button>' +
-        '<button type="button" class="btn" onclick="itemAction(' + it.id + ',\'archive\')">' + (it.is_archived ? 'Вернуть в Inbox' : 'В архив') + '</button>' +
+        '<button type="button" class="btn" onclick="shareItem(' + it.id + ')">Поделиться</button>' +
         '<button type="button" class="btn" onclick="itemAction(' + it.id + ',\'autotag\')">ИИ-теги</button>' +
         '<button type="button" class="btn btn-danger" onclick="itemAction(' + it.id + ',\'trash\')">В корзину</button>' +
         '</div>';
       const editForm =
-        '<form id="qlEditForm" class="surface" style="margin:6px 0 0">' +
+        '<form id="qlEditForm" class="surface" style="margin:8px 0 0">' +
         '<div class="field"><label>Название</label><input name="name" type="text" value="' + esc(it.name || '') + '"></div>' +
+        '<div class="field"><label>Коллекция / проект</label><input name="collection" type="text" value="' + esc(it.collection || '') + '" placeholder="Например: Диплом"></div>' +
         '<div class="field"><label>Теги (#тег1 #тег2)</label><input name="tags" type="text" value="' + esc(it.tags || '') + '"></div>' +
+        '<div class="field"><label>Личная заметка</label><textarea name="note" rows="2" placeholder="Ваши комментарии...">' + esc(it.note || '') + '</textarea></div>' +
         '<div class="field"><label>Категория</label><select name="category">' + catOpts + '</select></div>' +
         '<button type="submit" class="btn-primary">Сохранить изменения</button></form>';
       const textBlock = fullText
-        ? '<h3 class="sec-title">Текст / расшифровка</h3><pre class="content" style="max-height:280px;overflow:auto">' + esc(fullText) + '</pre>'
+        ? '<h3 class="sec-title">Текст / расшифровка</h3><pre class="content" style="max-height:260px;overflow:auto">' + esc(fullText) + '</pre>'
         : '';
-      body.innerHTML = actionsHtml + sumHtml + media + editForm + textBlock;
-      document.getElementById('qlEditForm').addEventListener('submit', async (ev) => {
+      body.innerHTML = splitHead + actionsHtml + sumHtml + media + editForm + textBlock;
+      const ef = body.querySelector('#qlEditForm');
+      if (ef) ef.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const fd = new FormData(ev.target);
         try {
           await api('/api/items/' + it.id, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: fd.get('name'), tags: fd.get('tags'), category: fd.get('category') })
+            body: JSON.stringify({
+              name: fd.get('name'),
+              collection: fd.get('collection'),
+              tags: fd.get('tags'),
+              note: fd.get('note'),
+              category: fd.get('category')
+            })
           });
           toast('Изменения сохранены');
           setTimeout(() => location.reload(), 350);
@@ -1204,6 +1414,150 @@ APP_CLIENT_JS = r"""
     } catch (err) {
       body.innerHTML = '<div class="sub">Не удалось загрузить: ' + esc(err.message) + '</div>';
     }
+  };
+
+  window.shareItem = async function(id) {
+    try {
+      const r = await api('/api/items/' + id + '/share', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hours: 168 })
+      });
+      const fullUrl = location.origin + r.url;
+      navigator.clipboard.writeText(fullUrl).then(() => toast('Ссылка на 7 дней скопирована: ' + fullUrl)).catch(() => prompt('Публичная ссылка (7 дней):', fullUrl));
+    } catch (err) { toast('Ошибка шаринга: ' + err.message); }
+  };
+
+  window.toggleSplitView = function() {
+    document.body.classList.toggle('split-active');
+    const on = document.body.classList.contains('split-active');
+    try { localStorage.setItem('kopilka_split', on ? '1' : '0'); } catch (e) {}
+    toast(on ? 'Панель предпросмотра включена' : 'Панель предпросмотра скрыта');
+  };
+  try {
+    if (localStorage.getItem('kopilka_split') === '1' && document.getElementById('splitPane')) {
+      document.body.classList.add('split-active');
+    }
+  } catch (e) {}
+
+  // Lightbox для галереи изображений
+  let lbImages = [];
+  let lbIdx = 0;
+  let lbZoom = 1;
+  window.openLightbox = function(src) {
+    lbImages = Array.from(document.querySelectorAll('img.thumb, img.preview-img')).map(i => i.getAttribute('src')).filter(Boolean);
+    lbIdx = Math.max(0, lbImages.indexOf(src));
+    if (!lbImages.length) { lbImages = [src]; lbIdx = 0; }
+    lbZoom = 1;
+    const lb = document.getElementById('lightbox');
+    const img = document.getElementById('lightboxImg');
+    if (!lb || !img) return;
+    img.src = lbImages[lbIdx];
+    img.style.transform = 'scale(1)';
+    lb.classList.add('open');
+  };
+  window.closeLightbox = function() {
+    const lb = document.getElementById('lightbox');
+    if (lb) lb.classList.remove('open');
+  };
+  window.stepLightbox = function(delta) {
+    if (!lbImages.length) return;
+    lbIdx = (lbIdx + delta + lbImages.length) % lbImages.length;
+    lbZoom = 1;
+    const img = document.getElementById('lightboxImg');
+    if (img) { img.src = lbImages[lbIdx]; img.style.transform = 'scale(1)'; }
+  };
+  const lbImgEl = document.getElementById('lightboxImg');
+  if (lbImgEl) {
+    lbImgEl.addEventListener('click', () => {
+      lbZoom = lbZoom === 1 ? 1.85 : 1;
+      lbImgEl.style.transform = 'scale(' + lbZoom + ')';
+    });
+  }
+
+  // Command Palette Ctrl+K
+  window.openCmdPalette = function() {
+    const m = document.getElementById('cmdModal');
+    const inp = document.getElementById('cmdInput');
+    if (!m || !inp) return;
+    m.classList.add('open');
+    inp.value = '';
+    inp.focus();
+    renderCmdList('');
+  };
+  window.closeCmdPalette = function() {
+    const m = document.getElementById('cmdModal');
+    if (m) m.classList.remove('open');
+  };
+  function renderCmdList(q) {
+    const box = document.getElementById('cmdList');
+    if (!box) return;
+    const low = (q || '').trim().toLowerCase();
+    const baseCmds = [
+      { label: 'Добавить материал (+)', hint: 'N', fn: () => { closeCmdPalette(); openUploadModal(); } },
+      { label: 'Спросить Копилку (ИИ)', hint: 'RAG', fn: () => { closeCmdPalette(); openAskModal(); } },
+      { label: 'Переключить Split-View (Панель предпросмотра)', hint: 'Win11', fn: () => { closeCmdPalette(); toggleSplitView(); } },
+      { label: 'Открыть Избранное', hint: 'Раздел', href: '/?status=favorites' },
+      { label: 'Открыть Входящие (Inbox)', hint: 'Раздел', href: '/?status=inbox' },
+      { label: 'Открыть Корзину', hint: 'Раздел', href: '/?status=trash' },
+      { label: 'Правила автосортировки (Smart Rules)', hint: '/rules', href: '/rules' },
+      { label: 'RSS-подписки', hint: '/rss', href: '/rss' },
+      { label: 'Статистика и здоровье базы', hint: '/stats', href: '/stats' },
+      { label: 'Тема: Windows 11 (Светлая)', hint: 'Тема', fn: () => { document.getElementById('themeSelect').value='win11'; document.getElementById('themeSelect').dispatchEvent(new Event('change')); closeCmdPalette(); } },
+      { label: 'Тема: Windows 11 (Тёмная)', hint: 'Тема', fn: () => { document.getElementById('themeSelect').value='win11-dark'; document.getElementById('themeSelect').dispatchEvent(new Event('change')); closeCmdPalette(); } },
+    ];
+    const filtered = baseCmds.filter(c => !low || c.label.toLowerCase().includes(low) || c.hint.toLowerCase().includes(low));
+    box.innerHTML = '';
+    filtered.forEach(c => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cmd-item';
+      btn.innerHTML = '<span>' + esc(c.label) + '</span><span class="sub">' + esc(c.hint) + '</span>';
+      btn.onclick = () => c.href ? (location.href = c.href) : c.fn();
+      box.appendChild(btn);
+    });
+    if (low.length >= 2) {
+      const goSearch = document.createElement('button');
+      goSearch.type = 'button';
+      goSearch.className = 'cmd-item';
+      goSearch.innerHTML = '<span>Искать в базе: «' + esc(q) + '»</span><span class="sub">Enter</span>';
+      goSearch.onclick = () => { location.href = '/?q=' + encodeURIComponent(q); };
+      box.prepend(goSearch);
+    }
+  }
+  const cmdInp = document.getElementById('cmdInput');
+  if (cmdInp) {
+    cmdInp.addEventListener('input', () => renderCmdList(cmdInp.value));
+    cmdInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && cmdInp.value.trim()) {
+        e.preventDefault();
+        location.href = '/?q=' + encodeURIComponent(cmdInp.value.trim());
+      }
+    });
+  }
+
+  // Хайлайты (цитаты) на странице /item/{id}
+  window.saveSelectionHighlight = async function(itemId, color) {
+    const sel = window.getSelection ? String(window.getSelection()).trim() : '';
+    const quote = sel || prompt('Введите цитату для сохранения:');
+    if (!quote) return;
+    const comment = prompt('Комментарий к цитате (необязательно):') || '';
+    try {
+      await api('/api/items/' + itemId + '/highlights', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quote, color: color || 'yellow', comment })
+      });
+      toast('Цитата сохранена');
+      setTimeout(() => location.reload(), 300);
+    } catch (err) { toast('Ошибка: ' + err.message); }
+  };
+  window.deleteHighlight = async function(hlId) {
+    try {
+      await api('/api/highlights/' + hlId, { method: 'DELETE' });
+      toast('Цитата удалена');
+      setTimeout(() => location.reload(), 250);
+    } catch (err) { toast('Ошибка: ' + err.message); }
   };
 
   window.closeQuickLook = function() {
@@ -1252,7 +1606,7 @@ APP_CLIENT_JS = r"""
       const files = e.dataTransfer && e.dataTransfer.files;
       if (files && files.length) {
         const fd = new FormData();
-        fd.append('file', files[0]);
+        for (const f of files) fd.append('file', f);
         sendUpload(fd);
       }
     });
@@ -1277,9 +1631,16 @@ APP_CLIENT_JS = r"""
     }
   });
 
-  // Модалка «Спросить Копилку» (AI RAG)
+  // Модалка «Спросить Копилку» (диалоговый мини-NotebookLM)
+  const askHistory = [];
   window.openAskModal = function() {
     const m = document.getElementById('askModal');
+    const hint = document.getElementById('askScopeHint');
+    if (hint) {
+      hint.textContent = selectedIds.size
+        ? ('Контекст: выбранные чекбоксами материалы (' + selectedIds.size + ' шт.)')
+        : 'Контекст: автоматический поиск по всей базе Копилки';
+    }
     if (m) { m.classList.add('open'); const inp = document.getElementById('askInput'); if (inp) inp.focus(); }
   };
   window.closeAskModal = function() {
@@ -1291,15 +1652,18 @@ APP_CLIENT_JS = r"""
     askForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const q = document.getElementById('askInput').value.trim();
+      const modeEl = document.getElementById('askMode');
+      const mode = modeEl ? modeEl.value : 'answer';
       const out = document.getElementById('askResult');
       if (!q) return;
-      out.innerHTML = '<div class="sub">Ищу по базе и формирую ответ...</div>';
+      out.innerHTML = '<div class="skeleton" style="width:80%"></div><div class="skeleton" style="width:60%"></div>';
       try {
         const r = await api('/api/ask', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question: q })
+          body: JSON.stringify({ question: q, mode, ids: Array.from(selectedIds), history: askHistory.slice(-6) })
         });
+        askHistory.push({ role: 'user', text: q }, { role: 'assistant', text: r.answer });
         const refs = (r.sources || []).map(s => '<a class="tag-pill" href="/item/' + s.id + '">#' + s.id + ' ' + esc(s.title) + '</a>').join(' ');
         out.innerHTML = '<pre class="content">' + esc(r.answer) + '</pre>' + (refs ? '<div class="tags-bar">' + refs + '</div>' : '');
       } catch (err) {
@@ -1308,22 +1672,65 @@ APP_CLIENT_JS = r"""
     });
   }
 
-  // Живой поиск с debounce + горячие клавиши (/ , Ctrl+K , N , Esc)
+  // Клавиатурная навигация J/K/Space/S/E/P/Del + Ctrl+K Command Palette + Lightbox arrows
+  let kbIdx = -1;
+  function getNavRows() {
+    return Array.from(document.querySelectorAll('[data-item-row]'));
+  }
+  function moveKb(delta) {
+    const rows = getNavRows();
+    if (!rows.length) return;
+    rows.forEach(r => r.classList.remove('kb-focus'));
+    kbIdx = Math.max(0, Math.min(rows.length - 1, kbIdx + delta));
+    const cur = rows[kbIdx];
+    cur.classList.add('kb-focus');
+    cur.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (document.body.classList.contains('split-active') && window.innerWidth > 1180) {
+      openQuickLook(Number(cur.dataset.itemRow));
+    }
+  }
+
+  // Живой SPA-поиск (обновление списка без перезагрузки страницы при вводе)
   const qInput = document.getElementById('searchInput');
   const filterForm = document.getElementById('filterForm');
   if (qInput && filterForm) {
     qInput.addEventListener('input', () => {
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => { filterForm.submit(); }, 550);
+      searchTimer = setTimeout(async () => {
+        const fd = new FormData(filterForm);
+        const qs = new URLSearchParams();
+        for (const [k, v] of fd.entries()) { if (v) qs.set(k, v); }
+        const newUrl = '/?' + qs.toString();
+        try {
+          history.replaceState(null, '', newUrl);
+          const htmlTxt = await (await fetch(newUrl, { credentials: 'same-origin' })).text();
+          const doc = new DOMParser().parseFromString(htmlTxt, 'text/html');
+          const freshList = doc.getElementById('listContainer');
+          const curList = document.getElementById('listContainer');
+          const freshBadge = doc.querySelector('.badge-count');
+          const curBadge = document.querySelector('.badge-count');
+          if (freshList && curList) curList.innerHTML = freshList.innerHTML;
+          if (freshBadge && curBadge) curBadge.textContent = freshBadge.textContent;
+        } catch (err) {
+          filterForm.submit();
+        }
+      }, 320);
     });
   }
 
   document.addEventListener('keydown', (e) => {
+    const lbOpen = document.getElementById('lightbox') && document.getElementById('lightbox').classList.contains('open');
+    if (lbOpen) {
+      if (e.key === 'ArrowLeft') stepLightbox(-1);
+      else if (e.key === 'ArrowRight') stepLightbox(1);
+      else if (e.key === 'Escape') closeLightbox();
+      return;
+    }
     const tag = (document.activeElement && document.activeElement.tagName) || '';
     const inField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag);
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      if (qInput) { qInput.focus(); qInput.select(); }
+      openCmdPalette();
     } else if (e.key === '/' && !inField) {
       e.preventDefault();
       if (qInput) { qInput.focus(); qInput.select(); }
@@ -1334,6 +1741,23 @@ APP_CLIENT_JS = r"""
       closeQuickLook();
       closeUploadModal();
       closeAskModal();
+      closeCmdPalette();
+      closeLightbox();
+    } else if (!inField && !e.ctrlKey && !e.metaKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'j') { e.preventDefault(); moveKb(1); }
+      else if (k === 'k') { e.preventDefault(); moveKb(-1); }
+      else if (kbIdx >= 0) {
+        const rows = getNavRows();
+        const cur = rows[kbIdx];
+        const id = cur ? Number(cur.dataset.itemRow) : 0;
+        if (!id) return;
+        if (e.key === ' ') { e.preventDefault(); openQuickLook(id); }
+        else if (k === 's') { e.preventDefault(); itemAction(id, 'favorite'); }
+        else if (k === 'e') { e.preventDefault(); itemAction(id, 'archive'); }
+        else if (k === 'p') { e.preventDefault(); itemAction(id, 'pin'); }
+        else if (e.key === 'Delete') { e.preventDefault(); itemAction(id, 'trash'); }
+      }
     }
   });
 

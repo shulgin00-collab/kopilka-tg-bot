@@ -10,7 +10,7 @@ import socket
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
@@ -32,6 +32,7 @@ class PageParser(HTMLParser):
         self._skip_depth = 0
         self.title_parts: list[str] = []
         self.og_title: str | None = None
+        self.og_image: str | None = None
         self.description: str | None = None
         self._chunks: list[str] = []
 
@@ -50,6 +51,8 @@ class PageParser(HTMLParser):
             if content:
                 if prop == "og:title" and not self.og_title:
                     self.og_title = content
+                elif prop in ("og:image", "twitter:image") and not self.og_image:
+                    self.og_image = content
                 elif (prop == "og:description" or name == "description") and not self.description:
                     self.description = content
         elif t in BLOCK_TAGS and self._skip_depth == 0:
@@ -88,11 +91,33 @@ class PageParser(HTMLParser):
         return title, desc, body
 
 
+def estimate_read_minutes(text: str | None) -> int:
+    if not text:
+        return 0
+    words = len(re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]+", text))
+    if words < 40:
+        return 0
+    return max(1, round(words / 180))
+
+
 def parse_html_content(raw_html: str) -> tuple[str | None, str | None, str]:
     parser = PageParser()
     parser.feed(raw_html)
     parser.close()
     return parser.result()
+
+
+def parse_html_full(raw_html: str, base_url: str = "") -> tuple[str | None, str | None, str, str | None, int]:
+    parser = PageParser()
+    parser.feed(raw_html)
+    parser.close()
+    title, desc, body = parser.result()
+    img = parser.og_image
+    if img and base_url and not img.startswith(("http://", "https://", "data:")):
+        img = urljoin(base_url, img)
+    if img and not img.startswith(("http://", "https://")):
+        img = None
+    return title, desc, body, img, estimate_read_minutes(body)
 
 
 def _decode_html(raw: bytes, header_charset: str | None) -> str:
@@ -183,9 +208,9 @@ async def fetch_page_snapshot(
         return {"title": None, "description": None, "text": None, "snapshot_path": None}
 
     decoded = _decode_html(raw, header_charset)
-    title, desc, body = await asyncio.to_thread(parse_html_content, decoded)
+    title, desc, body, og_image, read_minutes = await asyncio.to_thread(parse_html_full, decoded, url)
     if not (title or desc or body):
-        return {"title": None, "description": None, "text": None, "snapshot_path": None}
+        return {"title": None, "description": None, "text": None, "snapshot_path": None, "og_image": None, "read_minutes": 0}
 
     snapshot_path: str | None = None
     ts = saved_at or datetime.now()
@@ -203,4 +228,6 @@ async def fetch_page_snapshot(
         "description": desc,
         "text": combined_text,
         "snapshot_path": snapshot_path,
+        "og_image": og_image,
+        "read_minutes": read_minutes,
     }

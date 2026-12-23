@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import json
 import logging
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -252,8 +255,15 @@ async def auto_tag_item(
     return top, extractive_summary(text, max_len=160)
 
 
-async def ask_knowledge_base(question: str, items: list[dict], cfg: Config) -> str:
-    """Отвечает на вопрос по найденным материалам Копилки (RAG через Gemini с фолбэком)."""
+async def ask_knowledge_base(
+    question: str,
+    items: list[dict],
+    cfg: Config,
+    *,
+    history: list[dict[str, str]] | None = None,
+    mode: str = "answer",
+) -> str:
+    """Отвечает на вопрос по найденным материалам Копилки (диалоговый RAG через Gemini с фолбэком)."""
     q = (question or "").strip()
     if not q:
         return "Задайте вопрос, чтобы поискать ответ в Копилке."
@@ -261,29 +271,121 @@ async def ask_knowledge_base(question: str, items: list[dict], cfg: Config) -> s
         return "В Копилке не нашлось подходящих материалов по этому вопросу."
 
     context_blocks: list[str] = []
-    for it in items[:8]:
+    for it in items[:10]:
         cat_title = CATEGORIES.get(it["category"], ("Прочее", ""))[0]
         title = it.get("name") or it.get("url") or f"Заметка #{it['id']}"
         body = it.get("summary") or it.get("extracted_text") or it.get("text") or it.get("url") or ""
-        body = re.sub(r"\s+", " ", body).strip()[:1400]
+        body = re.sub(r"\s+", " ", body).strip()[:1500]
         tags = f" | теги: {it['tags']}" if it.get("tags") else ""
         context_blocks.append(f"[#{it['id']} | {cat_title} | {it['created_at'][:10]}{tags}] {title}\n{body}")
 
     if cfg.gemini_api_key:
-        prompt = (
-            "Ты личный ассистент базы знаний «Копилка». Ответь на вопрос пользователя на русском языке, "
-            "опираясь ТОЛЬКО на приведённые фрагменты. Обязательно ссылайся на номера материалов в формате [#ID]. "
-            "Не используй длинное тире, пиши чётко и по делу.\n\n"
-            f"Вопрос: {q}\n\nМатериалы:\n" + "\n\n".join(context_blocks)
+        hist_txt = ""
+        if history:
+            h_lines = [f"{m.get('role', 'user')}: {(m.get('text') or '')[:300]}" for m in history[-6:]]
+            hist_txt = "Предыдущий диалог:\n" + "\n".join(h_lines) + "\n\n"
+        mode_hint = (
+            "Сравни эти материалы и оформи ответ в виде компактной Markdown-таблицы + короткого вывода."
+            if mode == "compare"
+            else (
+                "Сделай структурированный конспект по всем этим материалам с ключевыми выводами."
+                if mode == "summary"
+                else "Ответь на вопрос пользователя чётко и по делу."
+            )
         )
-        ans = await call_gemini(cfg, [{"text": prompt}], max_output_tokens=700)
+        prompt = (
+            "Ты личный ассистент базы знаний «Копилка». Отвечай на русском языке, "
+            "опираясь ТОЛЬКО на приведённые фрагменты. Обязательно ссылайся на номера материалов в формате [#ID]. "
+            f"Не используй длинное тире. {mode_hint}\n\n"
+            f"{hist_txt}Вопрос: {q}\n\nМатериалы:\n" + "\n\n".join(context_blocks)
+        )
+        ans = await call_gemini(cfg, [{"text": prompt}], max_output_tokens=900)
         if ans:
             return ans.replace("\u2014", "-")
 
-    # Фолбэк без API-ключа: структурированная выдача найденных фрагментов
     lines = [f"Найдено релевантных материалов: {len(items[:5])}"]
     for it in items[:5]:
         title = it.get("name") or it.get("url") or f"Заметка #{it['id']}"
         snippet = re.sub(r"\s+", " ", it.get("summary") or it.get("extracted_text") or it.get("text") or "").strip()[:180]
         lines.append(f"- [#{it['id']}] {title}" + (f": {snippet}" if snippet else ""))
     return "\n".join(lines)
+
+
+def _local_hash_embedding(text: str, dim: int = 64) -> list[float]:
+    """Компактный локальный вектор по словам и триграммам (работает офлайн без API)."""
+    vec = [0.0] * dim
+    tokens = re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{2,}", (text or "").lower())
+    if not tokens:
+        return vec
+    for tok in tokens[:500]:
+        grams = [tok] + ([tok[i : i + 3] for i in range(len(tok) - 2)] if len(tok) >= 4 else [])
+        for g in grams:
+            h = int(hashlib.md5(g.encode("utf-8")).hexdigest()[:8], 16)
+            idx = h % dim
+            sign = 1.0 if (h & 1) == 0 else -1.0
+            vec[idx] += sign
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [round(v / norm, 4) for v in vec]
+
+
+async def compute_embedding(text: str, cfg: Config) -> list[float]:
+    """Вычисляет векторное представление текста (Gemini embedding-001 с локальным фолбэком)."""
+    clean = re.sub(r"\s+", " ", text or "").strip()[:4000]
+    if not clean:
+        return []
+    if cfg.gemini_api_key:
+        url = f"{GEMINI_API_BASE}/gemini-embedding-001:embedContent"
+        payload = {"model": "models/gemini-embedding-001", "content": {"parts": [{"text": clean}]}, "outputDimensionality": 128}
+        headers = {"Content-Type": "application/json", "x-goog-api-key": cfg.gemini_api_key}
+        try:
+            timeout = aiohttp.ClientTimeout(total=15, connect=6)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json=payload, headers=headers) as resp:
+                    if resp.status < 400:
+                        data = await resp.json()
+                        vals = (data.get("embedding") or {}).get("values")
+                        if vals and isinstance(vals, list):
+                            return [round(float(x), 5) for x in vals]
+        except Exception as e:
+            log.debug("Gemini embedding fallback: %s", e)
+    return _local_hash_embedding(clean)
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+async def semantic_search_items(query: str, items: list[dict], cfg: Config, top_k: int = 30) -> list[dict]:
+    """Семантическое ранжирование материалов по смысловой близости к запросу."""
+    if not query or not items:
+        return []
+    q_vec = await compute_embedding(query, cfg)
+    if not q_vec:
+        return []
+    scored: list[tuple[float, dict]] = []
+    for it in items:
+        vec: list[float] = []
+        if it.get("embedding"):
+            try:
+                parsed = json.loads(it["embedding"])
+                if isinstance(parsed, list) and len(parsed) == len(q_vec):
+                    vec = parsed
+            except Exception:
+                pass
+        if not vec:
+            txt = " ".join(
+                str(it.get(k) or "") for k in ("name", "tags", "summary", "text", "extracted_text", "url")
+            )[:2000]
+            vec = _local_hash_embedding(txt, dim=len(q_vec))
+        sim = cosine_similarity(q_vec, vec)
+        if sim > 0.05:
+            scored.append((sim, it))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [it for _, it in scored[:top_k]]
