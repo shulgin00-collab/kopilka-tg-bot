@@ -286,11 +286,30 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         theme: str | None = None,
         theme_needed: bool = False,
         cors_req: web.Request | None = None,
+        req: web.Request | None = None,
     ) -> web.StreamResponse:
+        is_https = bool(
+            req and (req.secure or (req.headers.get("X-Forwarded-Proto") or "").lower() == "https")
+        )
+        samesite = "None" if is_https else "Lax"
         if auth_needed:
-            resp.set_cookie("kopilka_token", effective_web_token(cfg), httponly=True, samesite="Lax", max_age=30 * 86400)
+            resp.set_cookie(
+                "kopilka_token",
+                effective_web_token(cfg),
+                httponly=True,
+                samesite=samesite,
+                secure=is_https,
+                max_age=30 * 86400,
+            )
         if theme_needed and theme:
-            resp.set_cookie("kopilka_theme", theme, httponly=False, samesite="Lax", max_age=365 * 86400)
+            resp.set_cookie(
+                "kopilka_theme",
+                theme,
+                httponly=False,
+                samesite=samesite,
+                secure=is_https,
+                max_age=365 * 86400,
+            )
         if cors_req is not None:
             for k, v in _cors_headers(cors_req).items():
                 resp.headers[k] = v
@@ -713,10 +732,10 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "</div>"
             "</main></div>"
             f"{modals_html}"
-            f"<script>window.KOPILKA_STATE={{categories:{cat_json}}};</script>"
+            f"<script>window.KOPILKA_STATE={{categories:{cat_json},token:{json.dumps(effective_web_token(cfg))}}};</script>"
             f"{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
         )
-        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie)
+        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie, req=request)
 
     async def item_detail(request: web.Request) -> web.Response:
         theme, set_theme_cookie = _resolve_theme(request)
@@ -821,6 +840,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                 f"<pre id='rawText' class='content'>{html.escape(text_content)}</pre></div>"
             )
 
+        tok_json = json.dumps(effective_web_token(cfg))
         heading_title = it.get("name") or it.get("url") or f"Материал #{it['id']}"
         page = (
             f"<!doctype html><html lang='ru' data-theme='{html.escape(theme)}'><head><meta charset='utf-8'>"
@@ -836,9 +856,9 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "<div id='lightbox' class='lightbox' onclick='if(event.target===this)closeLightbox()'>"
             "<div class='lightbox-bar'><button type='button' class='btn' onclick='closeLightbox()'>Закрыть</button></div>"
             "<img id='lightboxImg' src='' alt=''></div>"
-            f"</div>{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
+            f"</div><script>window.KOPILKA_STATE={{token:{tok_json}}};</script>{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
         )
-        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie)
+        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie, req=request)
 
     async def share_page(request: web.Request) -> web.Response:
         """Публичная страница расшаренного материала (не требует WEB_TOKEN)."""
@@ -925,17 +945,19 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "<th>ID</th><th>Название</th><th>Условие</th><th>Категория</th><th>Теги</th><th>Коллекция</th><th>Избранное</th><th>Действие</th>"
             f"</tr></thead><tbody>{rows or '<tr><td colspan=8>Правил пока нет.</td></tr>'}</tbody></table></div>"
             "</main></div>"
+            f"<script>window.KOPILKA_STATE={{token:{json.dumps(effective_web_token(cfg))}}};</script>"
+            f"{THEME_BIND_SCRIPT}{APP_CLIENT_JS}"
             "<script>"
             "document.getElementById('ruleForm').addEventListener('submit',async e=>{"
             "e.preventDefault();const fd=new FormData(e.target);"
-            "await fetch('/api/rules',{method:'POST',headers:{'Content-Type':'application/json'},"
+            "await kopilkaApi('/api/rules',{method:'POST',headers:{'Content-Type':'application/json'},"
             "body:JSON.stringify({name:fd.get('name'),match_field:fd.get('match_field'),match_pattern:fd.get('match_pattern'),"
             "set_category:fd.get('set_category'),add_tags:fd.get('add_tags'),set_collection:fd.get('set_collection'),set_favorite:!!fd.get('set_favorite')})});"
             "location.reload();});"
-            "async function delRule(id){await fetch('/api/rules/'+id,{method:'DELETE'});location.reload();}"
-            f"</script>{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
+            "async function delRule(id){await kopilkaApi('/api/rules/'+id,{method:'DELETE'});location.reload();}"
+            "</script></body></html>"
         )
-        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie)
+        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie, req=request)
 
     async def rss_page(request: web.Request) -> web.Response:
         theme, set_theme_cookie = _resolve_theme(request)
@@ -975,16 +997,18 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "<th>ID</th><th>Название</th><th>Адрес ленты</th><th>Последняя проверка</th><th>Действие</th>"
             f"</tr></thead><tbody>{rows or '<tr><td colspan=5>Подписок пока нет.</td></tr>'}</tbody></table></div>"
             "</main></div>"
+            f"<script>window.KOPILKA_STATE={{token:{json.dumps(effective_web_token(cfg))}}};</script>"
+            f"{THEME_BIND_SCRIPT}{APP_CLIENT_JS}"
             "<script>"
             "document.getElementById('rssForm').addEventListener('submit',async e=>{"
             "e.preventDefault();const fd=new FormData(e.target);"
-            "await fetch('/api/rss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:fd.get('url'),title:fd.get('title')})});"
+            "await kopilkaApi('/api/rss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:fd.get('url'),title:fd.get('title')})});"
             "location.reload();});"
-            "async function delRss(id){await fetch('/api/rss/'+id,{method:'DELETE'});location.reload();}"
-            "async function checkRss(){const r=await (await fetch('/api/rss/check',{method:'POST'})).json();kopilkaToast('Новых материалов: '+r.added);setTimeout(()=>location.reload(),600);}"
-            f"</script>{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
+            "async function delRss(id){await kopilkaApi('/api/rss/'+id,{method:'DELETE'});location.reload();}"
+            "async function checkRss(){const r=await kopilkaApi('/api/rss/check',{method:'POST'});kopilkaToast('Новых материалов: '+r.added);setTimeout(()=>location.reload(),600);}"
+            "</script></body></html>"
         )
-        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie)
+        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie, req=request)
 
     async def stats_page(request: web.Request) -> web.Response:
         theme, set_theme_cookie = _resolve_theme(request)
@@ -1071,12 +1095,14 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "</header>"
             f"{kpis}{chart_html}{cat_table}{health_html}{tags_card}"
             "</main></div>"
-            "<script>async function cleanOrphans(){if(!confirm('Удалить осиротевшие файлы с диска?'))return;"
-            "const r=await (await fetch('/api/health/clean-orphans',{method:'POST'})).json();"
+            f"<script>window.KOPILKA_STATE={{token:{json.dumps(effective_web_token(cfg))}}};</script>"
+            f"{THEME_BIND_SCRIPT}{APP_CLIENT_JS}"
+            "<script>async function cleanOrphans(){if(!(await kopilkaConfirm('Удалить осиротевшие файлы с диска?')))return;"
+            "const r=await kopilkaApi('/api/health/clean-orphans',{method:'POST'});"
             "kopilkaToast('Удалено файлов: '+r.removed);setTimeout(()=>location.reload(),500);}</script>"
-            f"{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
+            "</body></html>"
         )
-        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie)
+        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie, req=request)
 
     async def export_csv(request: web.Request) -> web.Response:
         ok, tg_uid, _ = _check_auth(request, cfg)

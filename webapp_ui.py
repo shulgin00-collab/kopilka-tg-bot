@@ -1191,12 +1191,43 @@ APP_CLIENT_JS = r"""
   window.kopilkaToast = toast;
 
   async function api(url, opts) {
-    const res = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts || {}));
+    const o = Object.assign({ credentials: 'same-origin' }, opts || {});
+    const headers = Object.assign({}, o.headers || {});
+    const tok = state.token || new URLSearchParams(location.search).get('token') || (function(){ try { return sessionStorage.getItem('kopilka_tok') || ''; } catch(e){ return ''; } })();
+    if (tok) {
+      try { sessionStorage.setItem('kopilka_tok', tok); } catch (e) {}
+      if (!headers['X-Kopilka-Token']) headers['X-Kopilka-Token'] = tok;
+    }
+    try {
+      if (window.Telegram && Telegram.WebApp && Telegram.WebApp.initData && !headers['X-Telegram-Init-Data']) {
+        headers['X-Telegram-Init-Data'] = Telegram.WebApp.initData;
+      }
+    } catch (e) {}
+    o.headers = headers;
+    const res = await fetch(url, o);
     const ct = res.headers.get('content-type') || '';
     const data = ct.includes('application/json') ? await res.json() : await res.text();
     if (!res.ok) throw new Error((data && data.error) || data || ('HTTP ' + res.status));
     return data;
   }
+  window.kopilkaApi = api;
+
+  function askConfirm(msg) {
+    return new Promise((resolve) => {
+      try {
+        if (window.Telegram && Telegram.WebApp && typeof Telegram.WebApp.showConfirm === 'function') {
+          Telegram.WebApp.showConfirm(msg, (ok) => resolve(!!ok));
+          return;
+        }
+      } catch (e) {}
+      try {
+        resolve(window.confirm(msg));
+      } catch (e) {
+        resolve(true);
+      }
+    });
+  }
+  window.kopilkaConfirm = askConfirm;
 
   // Мобильная боковая панель
   const sb = document.getElementById('sidebar');
@@ -1244,7 +1275,7 @@ APP_CLIENT_JS = r"""
       value = prompt('Введите тег(и), например: #работа #важно');
       if (!value) return;
     }
-    if (action === 'delete' && !confirm('Удалить выбранные материалы навсегда (' + ids.length + ')?')) return;
+    if (action === 'delete' && !(await askConfirm('Удалить выбранные материалы навсегда (' + ids.length + ')?'))) return;
     try {
       await api('/api/bulk', {
         method: 'POST',
@@ -1263,8 +1294,10 @@ APP_CLIENT_JS = r"""
   };
 
   // Быстрые действия по одному элементу
+  let pendingReload = null;
   window.itemAction = async function(id, action, btn) {
-    if (action === 'delete' && !confirm('Удалить материал #' + id + ' навсегда?')) return;
+    if (action === 'delete' && !(await askConfirm('Удалить материал #' + id + ' навсегда?'))) return;
+    if (pendingReload) { clearTimeout(pendingReload); pendingReload = null; }
     try {
       const r = await api('/api/items/' + id + '/action', {
         method: 'POST',
@@ -1276,24 +1309,35 @@ APP_CLIENT_JS = r"""
         if (btn) btn.classList.toggle('fav-on', !!r.is_favorite);
       } else if (action === 'pin') {
         toast(r.is_pinned ? 'Закреплено сверху' : 'Откреплено');
-        setTimeout(() => location.reload(), 300);
+        pendingReload = setTimeout(() => location.reload(), 300);
       } else if (action === 'archive') {
         toast(r.is_archived ? 'Перенесено в архив' : 'Возвращено во входящие', () => itemAction(id, 'archive'));
-        setTimeout(() => location.reload(), 1200);
+        pendingReload = setTimeout(() => location.reload(), 1200);
       } else if (action === 'trash') {
-        toast('Перемещено в корзину', () => itemAction(id, 'restore'));
         const row = document.querySelector('[data-item-row="' + id + '"]');
-        if (row) row.style.opacity = '0.35';
-        setTimeout(() => location.reload(), 1600);
+        if (row) row.style.display = 'none';
+        closeQuickLook();
+        toast('Перемещено в корзину', () => {
+          if (pendingReload) { clearTimeout(pendingReload); pendingReload = null; }
+          if (row) row.style.display = '';
+          itemAction(id, 'restore');
+        });
+        pendingReload = setTimeout(() => {
+          if (location.pathname.startsWith('/item/')) location.href = '/';
+          else location.reload();
+        }, 2200);
       } else if (action === 'restore') {
         toast('Восстановлено из корзины');
-        setTimeout(() => location.reload(), 300);
+        pendingReload = setTimeout(() => location.reload(), 350);
       } else if (action === 'delete') {
         toast('Удалено навсегда');
-        setTimeout(() => location.reload(), 300);
+        pendingReload = setTimeout(() => {
+          if (location.pathname.startsWith('/item/')) location.href = '/';
+          else location.reload();
+        }, 350);
       } else if (action === 'autotag') {
         toast(r.tags ? ('Теги: ' + r.tags) : 'Новые теги не найдены');
-        setTimeout(() => location.reload(), 450);
+        pendingReload = setTimeout(() => location.reload(), 450);
       }
     } catch (err) { toast('Ошибка: ' + err.message); }
   };
@@ -1303,7 +1347,7 @@ APP_CLIENT_JS = r"""
   };
 
   window.emptyTrash = async function() {
-    if (!confirm('Очистить всю корзину безвозвратно?')) return;
+    if (!(await askConfirm('Очистить всю корзину безвозвратно?'))) return;
     try {
       const r = await api('/api/trash/empty', { method: 'POST' });
       toast('Корзина очищена (' + r.deleted + ')');
