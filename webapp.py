@@ -695,6 +695,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             f"<h1>{html.escape(heading_text)}<span class='badge-count'>{total_count}</span></h1></div>"
             "<div class='topbar-actions'>"
             f"<button type='button' class='btn btn-primary' onclick='openUploadModal()'>{ICONS['plus']} Добавить</button>"
+            f"<button type='button' class='btn' title='Обновить список' onclick='location.reload()'>{ICONS['restore']} Обновить</button>"
             f"<button type='button' class='btn' onclick='openAskModal()'>{ICONS['spark']} ИИ</button>"
             f"<button type='button' class='btn' title='Панель предпросмотра (Split-View)' onclick='toggleSplitView()'>{ICONS['split']}</button>"
             "<div class='segmented' role='tablist' aria-label='Вид списка'>"
