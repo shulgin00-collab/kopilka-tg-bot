@@ -44,6 +44,7 @@ ICONS: dict[str, str] = {
     "rules": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2.5 4.5h11M2.5 8h7M2.5 11.5h9'/><circle cx='12' cy='8' r='1.5'/></svg>",
     "split": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><rect x='2' y='2.5' width='12' height='11' rx='1.2'/><path d='M9.5 2.5v11'/></svg>",
     "folder": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3V4.2z'/></svg>",
+    "cloud": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M4.5 12.5h7.3a2.7 2.7 0 0 0 .4-5.37A3.8 3.8 0 0 0 4.9 6.2a2.6 2.6 0 0 0-.4 6.3z'/></svg>",
 }
 
 
@@ -1228,6 +1229,24 @@ APP_CLIENT_JS = r"""
     });
   }
   window.kopilkaConfirm = askConfirm;
+
+  window.downloadSmart = function(url, filename) {
+    const absUrl = new URL(url, location.origin).toString();
+    try {
+      if (window.Telegram && Telegram.WebApp && typeof Telegram.WebApp.downloadFile === 'function') {
+        Telegram.WebApp.downloadFile({ url: absUrl, file_name: filename || 'file' }, (accepted) => {
+          if (accepted) toast('Скачивание началось...');
+        });
+        return;
+      }
+    } catch (e) {}
+    const a = document.createElement('a');
+    a.href = absUrl;
+    if (filename) a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
 
   // Мобильная боковая панель
   const sb = document.getElementById('sidebar');

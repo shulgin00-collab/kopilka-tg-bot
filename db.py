@@ -140,6 +140,25 @@ CREATE TABLE IF NOT EXISTS rss_feeds (
     last_checked TEXT,
     enabled      INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE TABLE IF NOT EXISTS cloud_targets (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    provider      TEXT    NOT NULL,          -- gdrive | mailru | yandex | onedrive | dropbox
+    name          TEXT    NOT NULL,
+    folder_path   TEXT    NOT NULL DEFAULT 'Kopilka_Sync',
+    auth_login    TEXT,                      -- email / логин для WebDAV
+    auth_secret   TEXT,                      -- пароль приложения или OAuth access_token
+    refresh_token TEXT,                      -- OAuth refresh_token (Google/OneDrive/Dropbox)
+    client_id     TEXT,                      -- OAuth client_id (необязательно)
+    client_secret TEXT,                      -- OAuth client_secret (необязательно)
+    auto_sync     INTEGER NOT NULL DEFAULT 1,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    last_sync_at  TEXT,
+    last_error    TEXT,
+    created_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_cloud_targets_user ON cloud_targets(user_id, enabled);
 """
 
 FTS_SCHEMA = """
@@ -227,12 +246,18 @@ class DB:
         self._conn.create_function("py_norm_url", 1, lambda s: normalize_url(s) if isinstance(s, str) else s)
         self._lock = threading.Lock()
         with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA cache_size=-16000")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(SCHEMA)
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(items)").fetchall()}
             for col_name, col_type in MIGRATION_COLUMNS.items():
                 if col_name not in cols:
                     self._conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_type}")
             self._conn.execute("CREATE INDEX IF NOT EXISTS ix_items_user_fuid ON items(user_id, file_unique_id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS ix_items_user_active ON items(user_id, deleted_at, is_pinned, id)")
             self._conn.executescript(FTS_SCHEMA)
             cnt_items = self._conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
             cnt_fts = self._conn.execute("SELECT COUNT(*) FROM items_fts").fetchone()[0]
@@ -474,6 +499,63 @@ class DB:
 
     def delete_rss(self, user_id: int, feed_id: int) -> bool:
         return self._write("DELETE FROM rss_feeds WHERE user_id=? AND id=?", (user_id, feed_id)).rowcount > 0
+
+    # --- облачная синхронизация (5 облаков) ------------------------------
+    def add_cloud_target(
+        self,
+        user_id: int,
+        provider: str,
+        name: str,
+        folder_path: str,
+        created_at: str,
+        *,
+        auth_login: str | None = None,
+        auth_secret: str | None = None,
+        refresh_token: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        auto_sync: bool = True,
+    ) -> int:
+        prov = provider.strip().lower()
+        return self._write(
+            "INSERT INTO cloud_targets "
+            "(user_id, provider, name, folder_path, auth_login, auth_secret, refresh_token, client_id, client_secret, auto_sync, enabled, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            (
+                user_id,
+                prov,
+                (name or prov).strip()[:100],
+                (folder_path or "Kopilka_Sync").strip().strip("/") or "Kopilka_Sync",
+                (auth_login or "").strip() or None,
+                (auth_secret or "").strip() or None,
+                (refresh_token or "").strip() or None,
+                (client_id or "").strip() or None,
+                (client_secret or "").strip() or None,
+                1 if auto_sync else 0,
+                created_at,
+            ),
+        ).lastrowid
+
+    def list_cloud_targets(self, user_id: int, enabled_only: bool = False, auto_only: bool = False) -> list[dict]:
+        where = ["user_id=?"]
+        if enabled_only:
+            where.append("enabled=1")
+        if auto_only:
+            where.append("auto_sync=1")
+        return self._rows(f"SELECT * FROM cloud_targets WHERE {' AND '.join(where)} ORDER BY id ASC", (user_id,))
+
+    def get_cloud_target(self, user_id: int, target_id: int) -> dict | None:
+        rows = self._rows("SELECT * FROM cloud_targets WHERE user_id=? AND id=?", (user_id, target_id))
+        return rows[0] if rows else None
+
+    def update_cloud_target(self, target_id: int, **fields: Any) -> bool:
+        if not fields:
+            return False
+        sets = ", ".join(f"{k}=?" for k in fields)
+        return self._write(f"UPDATE cloud_targets SET {sets} WHERE id=?", (*fields.values(), target_id)).rowcount > 0
+
+    def delete_cloud_target(self, user_id: int, target_id: int) -> bool:
+        return self._write("DELETE FROM cloud_targets WHERE user_id=? AND id=?", (user_id, target_id)).rowcount > 0
 
     # --- здоровье базы и аудит ------------------------------------------
     def health_audit(self, user_id: int, storage_dir: Path) -> dict[str, Any]:

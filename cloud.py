@@ -29,6 +29,19 @@ def verify_signed_file_token(bot_token: str, item_id: int, sig: str | None) -> b
     return hmac.compare_digest(expected, sig.strip())
 
 
+def build_signed_export_token(bot_token: str, user_id: int) -> str:
+    """Строит HMAC-подпись для скачивания ZIP-архива в 1 клик (в том числе из Telegram Mini App)."""
+    mac = hmac.new(bot_token.encode("utf-8"), f"export:{user_id}".encode("utf-8"), hashlib.sha256)
+    return mac.hexdigest()[:24]
+
+
+def verify_signed_export_token(bot_token: str, user_id: int, sig: str | None) -> bool:
+    if not sig:
+        return False
+    expected = build_signed_export_token(bot_token, user_id)
+    return hmac.compare_digest(expected, sig.strip())
+
+
 def _upload_via_gdrive_cli(path: Path, folder_id: str | None) -> str | None:
     cmd = shutil.which("gdrive") or shutil.which("gdrive.cmd")
     if not cmd or not path.exists():

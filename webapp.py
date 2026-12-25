@@ -17,7 +17,7 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from aiohttp import web
 
@@ -32,8 +32,20 @@ from ai_enrich import (
 )
 from archive import build_zips, safe_name
 from categories import CATEGORIES, categorize
-from cloud import verify_signed_file_token
-from config import Config
+from cloud import (
+    build_signed_export_token,
+    build_signed_file_token,
+    verify_signed_export_token,
+    verify_signed_file_token,
+)
+from cloud_sync import (
+    CLOUD_PROVIDERS,
+    download_from_cloud_url,
+    ensure_cloud_folder,
+    sync_all_items_to_target,
+    sync_item_to_clouds,
+)
+from config import MB, Config
 from db import DB, extract_tags, normalize_tags
 from extractor import IMAGE_OCR_EXTENSIONS, extract_file_text
 from rss_poller import check_single_feed
@@ -256,6 +268,7 @@ def _render_sidebar(
     ])
 
     tools_links = "".join([
+        nav_link("/cloud", ICONS["cloud"], "Облака и синхронизация", None, active_page == "cloud"),
         nav_link("/rules", ICONS["rules"], "Правила (Smart Rules)", None, active_page == "rules"),
         nav_link("/rss", ICONS["rss"], "RSS-подписки", None, active_page == "rss"),
         nav_link("/stats", ICONS["stats"], "Статистика и здоровье", None, active_page == "stats"),
@@ -278,7 +291,16 @@ def _render_sidebar(
 
 
 def create_web_app(cfg: Config, db: DB) -> web.Application:
-    app = web.Application(client_max_size=150 * 1024 * 1024)
+    app = web.Application(client_max_size=0)
+    bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn_web_bg(coro) -> None:
+        try:
+            task = asyncio.create_task(coro)
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+        except RuntimeError:
+            pass
 
     def _apply_cookies(
         resp: web.StreamResponse,
@@ -415,7 +437,8 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             }.items()
             if v
         }
-        qs_export = urlencode({k: v for k, v in base_params.items() if k in ("q", "cat", "tag", "day_from", "day_to")})
+        export_sig = build_signed_export_token(cfg.bot_token, uid)
+        qs_export = urlencode({**{k: v for k, v in base_params.items() if k in ("q", "cat", "tag", "day_from", "day_to")}, "uid": uid, "sig": export_sig})
         qs_table = urlencode({**base_params, "view": "table"})
         qs_gallery = urlencode({**base_params, "view": "gallery"})
         qs_more = urlencode({**base_params, "view": view, "limit": limit + PAGE_SIZE})
@@ -508,8 +531,14 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                     if dom:
                         fav_img = f"<img class='favicon' src='https://www.google.com/s2/favicons?sz=32&domain={html.escape(dom)}' alt='' onerror='this.style.display=\"none\"'>"
                 read_m = f"<span class='read-badge'>~{it['read_minutes']} мин</span>" if it.get("read_minutes") else ""
+                dl_btn = ""
+                if it.get("path") and Path(it["path"]).exists():
+                    fsig = build_signed_file_token(cfg.bot_token, it["id"])
+                    fname_js = html.escape(json.dumps(it.get("name") or Path(it["path"]).name), quote=True)
+                    dl_btn = f"<button type='button' class='icon-btn' title='Скачать файл' onclick='downloadSmart(\"/file/{it['id']}?dl=1&sig={fsig}\",{fname_js})'>{ICONS['zip']}</button>"
                 hover_btns = (
-                    f"<button type='button' class='icon-btn' title='Закрепить' onclick='itemAction({it['id']},\"pin\")'>{ICONS['pin']}</button>"
+                    dl_btn
+                    + f"<button type='button' class='icon-btn' title='Закрепить' onclick='itemAction({it['id']},\"pin\")'>{ICONS['pin']}</button>"
                     f"<button type='button' class='icon-btn{' fav-on' if is_fav else ''}' title='Избранное' onclick='itemAction({it['id']},\"favorite\",this)'>{ICONS['star_fill' if is_fav else 'star']}</button>"
                     + (
                         f"<button type='button' class='icon-btn' title='Восстановить' onclick='itemAction({it['id']},\"restore\")'>{ICONS['restore']}</button>"
@@ -557,7 +586,12 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                     snippet = (it.get("text") or "")[:140]
                     main_cell = f"{pin_prefix}<a href='javascript:void(0)' onclick='openQuickLook({it['id']})'>{_highlight(snippet, q)}</a>"
                 else:
-                    dl = f" · <a href='/file/{it['id']}?dl=1'>Скачать</a>" if it.get("path") and Path(it["path"]).exists() else ""
+                    if it.get("path") and Path(it["path"]).exists():
+                        fsig = build_signed_file_token(cfg.bot_token, it["id"])
+                        fname_js = html.escape(json.dumps(it.get("name") or Path(it["path"]).name), quote=True)
+                        dl = f" · <a href='javascript:void(0)' onclick='downloadSmart(\"/file/{it['id']}?dl=1&sig={fsig}\",{fname_js})'>⬇ Скачать</a>"
+                    else:
+                        dl = ""
                     main_cell = f"{pin_prefix}<a href='javascript:void(0)' onclick='openQuickLook({it['id']})'><b>{_highlight(it.get('name') or 'файл', q)}</b></a>{dl}"
 
                 if it.get("summary"):
@@ -583,8 +617,14 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                         "</div>"
                     )
                 else:
+                    dl_act = ""
+                    if it.get("path") and Path(it["path"]).exists():
+                        fsig = build_signed_file_token(cfg.bot_token, it["id"])
+                        fname_js = html.escape(json.dumps(it.get("name") or Path(it["path"]).name), quote=True)
+                        dl_act = f"<button type='button' class='row-act' title='Скачать файл' onclick='downloadSmart(\"/file/{it['id']}?dl=1&sig={fsig}\",{fname_js})'>⬇</button>"
                     act_html = (
                         f"<div class='row-actions'>"
+                        f"{dl_act}"
                         f"<button type='button' class='row-act' title='Закрепить' onclick='itemAction({it['id']},\"pin\")'>📌</button>"
                         f"<button type='button' class='row-act' title='Избранное' onclick='itemAction({it['id']},\"favorite\",this)'>{'★' if is_fav else '☆'}</button>"
                         f"<button type='button' class='row-act' title='Архив' onclick='itemAction({it['id']},\"archive\")'>✓</button>"
@@ -702,7 +742,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             f"<a href='/?{qs_table}' class='{'active' if view == 'table' else ''}'>{ICONS['table']} Таблица</a>"
             f"<a href='/?{qs_gallery}' class='{'active' if view == 'gallery' else ''}'>{ICONS['grid']} Галерея</a>"
             "</div>"
-            f"<a class='btn' href='/export.zip?{qs_export}'>{ICONS['zip']} ZIP</a>"
+            f"<button type='button' class='btn' title='Скачать все файлы одним ZIP-архивом' onclick='downloadSmart(\"/export.zip?{qs_export}\",\"Kopilka_export.zip\")'>{ICONS['zip']} Скачать всё (ZIP)</button>"
             f"{theme_selector_html(theme)}"
             "</div></header>"
             f"{breadcrumbs_html}"
@@ -762,8 +802,10 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         if it.get("url"):
             actions.append(f"<a class='btn btn-primary' href='{html.escape(it['url'], quote=True)}' target='_blank' rel='noopener'>🔗 Открыть оригинал</a>")
         if exists:
-            actions.append(f"<a class='btn' href='/file/{it['id']}'>Открыть файл</a>")
-            actions.append(f"<a class='btn btn-primary' href='/file/{it['id']}?dl=1'>{ICONS['zip']} Скачать ({_fmt_size(it.get('size'))})</a>")
+            fsig = build_signed_file_token(cfg.bot_token, it["id"])
+            fname_js = html.escape(json.dumps(it.get("name") or p.name), quote=True)
+            actions.append(f"<a class='btn' href='/file/{it['id']}?sig={fsig}'>Открыть файл</a>")
+            actions.append(f"<button type='button' class='btn btn-primary' onclick='downloadSmart(\"/file/{it['id']}?dl=1&sig={fsig}\",{fname_js})'>{ICONS['zip']} Скачать ({_fmt_size(it.get('size'))})</button>")
         actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"pin\")'>{'📌 Открепить' if is_pin else '📌 Закрепить'}</button>")
         actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"favorite\",this)'>{'★ В избранном' if is_fav else '☆ В избранное'}</button>")
         actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"archive\")'>{'Вернуть в Inbox' if is_arch else '✓ В архив'}</button>")
@@ -1168,16 +1210,21 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         headers = {}
         if request.query.get("dl") == "1":
             fname = Path(it.get("name") or fpath.name).name.replace('"', "_")
-            headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+            ascii_name = re.sub(r"[^\x20-\x7E]+", "_", fname) or "file"
+            headers["Content-Disposition"] = f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(fname)}'
         resp = web.FileResponse(fpath, headers=headers)
         resp.content_type = ctype
-        return _apply_cookies(resp, set_cookie)
+        return _apply_cookies(resp, set_cookie, req=request)
 
-    async def export_zip(request: web.Request) -> web.Response:
+    async def export_zip(request: web.Request) -> web.StreamResponse:
         ok, tg_uid, _ = _check_auth(request, cfg)
-        if not ok:
+        sig = request.query.get("sig")
+        q_uid = request.query.get("uid", "")
+        sig_uid = int(q_uid) if q_uid.isdigit() else None
+        sig_ok = bool(sig_uid is not None and verify_signed_export_token(cfg.bot_token, sig_uid, sig))
+        if not (ok or sig_ok):
             raise web.HTTPUnauthorized(text="Доступ закрыт")
-        uid = _resolve_uid(request, cfg, tg_uid)
+        uid = sig_uid if (sig_ok and sig_uid is not None) else _resolve_uid(request, cfg, tg_uid)
         ids_raw = (request.query.get("ids") or "").strip()
         if ids_raw:
             wanted = [int(x) for x in re.findall(r"\d+", ids_raw)]
@@ -1199,13 +1246,26 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         tmp_root.mkdir(parents=True, exist_ok=True)
         tmp_dir = Path(tempfile.mkdtemp(dir=tmp_root))
         try:
-            parts = await asyncio.to_thread(build_zips, files, texts, tmp_dir, "Копилка выгрузка", 10**12)
-            data = await asyncio.to_thread(parts[0].read_bytes)
-            return web.Response(
-                body=data,
-                content_type="application/zip",
-                headers={"Content-Disposition": 'attachment; filename="Kopilka_export.zip"'},
+            parts = await asyncio.to_thread(build_zips, files, texts, tmp_dir, "Kopilka_export", 10**12)
+            zip_path = parts[0]
+            fsize = zip_path.stat().st_size
+            resp = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "application/zip",
+                    "Content-Length": str(fsize),
+                    "Content-Disposition": "attachment; filename=\"Kopilka_export.zip\"; filename*=UTF-8''Kopilka_export.zip",
+                },
             )
+            await resp.prepare(request)
+            with open(zip_path, "rb") as fp:
+                while True:
+                    chunk = await asyncio.to_thread(fp.read, 1024 * 1024)
+                    if not chunk:
+                        break
+                    await resp.write(chunk)
+            await resp.write_eof()
+            return resp
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1216,8 +1276,14 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
         uid = _resolve_uid(request, cfg, tg_uid)
         _, today_str, week_ago_str = _now_dates(cfg)
-        limit = max(1, min(200, int(request.query.get("limit") or 100)))
-        offset = max(0, int(request.query.get("offset") or 0))
+        try:
+            limit = max(1, min(200, int(request.query.get("limit") or 100)))
+        except ValueError:
+            limit = 100
+        try:
+            offset = max(0, int(request.query.get("offset") or 0))
+        except ValueError:
+            offset = 0
         status = (request.query.get("status") or "active").strip().lower()
         q = (request.query.get("q") or "").strip() or None
         if request.query.get("semantic") == "1" and q:
@@ -1501,8 +1567,9 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         uid = _resolve_uid(request, cfg, tg_uid)
         now, today_str, _ = _now_dates(cfg)
         created_at = now.strftime("%Y-%m-%d %H:%M:%S")
+        max_bytes = cfg.max_upload_mb * MB
 
-        uploaded_files: list[tuple[str, str | None, bytes]] = []
+        streamed_files: list[tuple[str, str | None, Path, int]] = []
         url_val = ""
         text_val = ""
         tags_val = ""
@@ -1524,7 +1591,31 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                 if part is None:
                     break
                 if part.name == "file" and part.filename:
-                    uploaded_files.append((part.filename, part.headers.get("Content-Type"), await part.read(decode=False)))
+                    clean_name = safe_name(part.filename)
+                    fmime = part.headers.get("Content-Type")
+                    cat = categorize(clean_name, fmime)
+                    dest_dir = cfg.storage_dir / str(uid) / today_str / cat
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest = dest_dir / clean_name
+                    i = 1
+                    while dest.exists():
+                        dest = dest_dir / f"{Path(clean_name).stem}_{i}{Path(clean_name).suffix}"
+                        i += 1
+                    written = 0
+                    try:
+                        with open(dest, "wb") as fp:
+                            while True:
+                                chunk = await part.read_chunk(1024 * 1024)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > max_bytes:
+                                    raise ValueError(f"Превышен лимит файла ({cfg.max_upload_mb} МБ)")
+                                await asyncio.to_thread(fp.write, chunk)
+                    except ValueError as ve:
+                        dest.unlink(missing_ok=True)
+                        return web.json_response({"error": str(ve)}, status=413, headers=_cors_headers(request))
+                    streamed_files.append((clean_name, fmime, dest, written))
                 elif part.name == "url":
                     url_val = (await part.text()).strip()
                 elif part.name == "text":
@@ -1538,21 +1629,12 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
 
         merged_tags = normalize_tags(" ".join(filter(None, [tags_val, " ".join(extract_tags(text_val))])))
 
-        if uploaded_files:
+        if streamed_files:
             created_ids: list[int] = []
-            for raw_fname, fmime, fbytes in uploaded_files:
-                clean_name = safe_name(raw_fname)
+            for clean_name, fmime, dest, fsize in streamed_files:
                 cat = categorize(clean_name, fmime)
-                dest_dir = cfg.storage_dir / str(uid) / today_str / cat
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest = dest_dir / clean_name
-                i = 1
-                while dest.exists():
-                    dest = dest_dir / f"{Path(clean_name).stem}_{i}{Path(clean_name).suffix}"
-                    i += 1
-                await asyncio.to_thread(dest.write_bytes, fbytes)
-                extracted = await asyncio.to_thread(extract_file_text, dest)
-                if not extracted and cfg.gemini_api_key:
+                extracted = await asyncio.to_thread(extract_file_text, dest) if fsize <= 80 * MB else None
+                if not extracted and cfg.gemini_api_key and fsize <= 18 * MB:
                     if dest.suffix.lower() in IMAGE_OCR_EXTENSIONS:
                         extracted = await ocr_with_gemini(dest, fmime, cfg)
                     elif cat == "audio":
@@ -1568,7 +1650,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                         "name": clean_name,
                         "path": str(dest),
                         "text": text_val or None,
-                        "size": len(fbytes),
+                        "size": fsize,
                         "tags": merged_tags,
                         "collection": col_val or None,
                         "source": "Веб-витрина",
@@ -1580,7 +1662,10 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                         "day": today_str,
                     },
                 )
-                created_ids.append(db.add_item(**fields))
+                iid = db.add_item(**fields)
+                created_ids.append(iid)
+                if (new_it := db.get_item(uid, iid)):
+                    _spawn_web_bg(sync_item_to_clouds(uid, new_it, db, cfg))
             return web.json_response({"ok": True, "id": created_ids[0], "ids": created_ids, "kind": "file"}, headers=_cors_headers(request))
 
         if url_val:
@@ -1613,6 +1698,8 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                 },
             )
             item_id = db.add_item(**fields)
+            if (new_it := db.get_item(uid, item_id)):
+                _spawn_web_bg(sync_item_to_clouds(uid, new_it, db, cfg))
             return web.json_response({"ok": True, "id": item_id, "kind": "link"}, headers=_cors_headers(request))
 
         if text_val:
@@ -1637,9 +1724,202 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                 },
             )
             item_id = db.add_item(**fields)
+            if (new_it := db.get_item(uid, item_id)):
+                _spawn_web_bg(sync_item_to_clouds(uid, new_it, db, cfg))
             return web.json_response({"ok": True, "id": item_id, "kind": "note"}, headers=_cors_headers(request))
 
         return web.json_response({"error": "Передайте файл, ссылку или текст заметки"}, status=400, headers=_cors_headers(request))
+
+    async def cloud_page(request: web.Request) -> web.Response:
+        theme, set_theme_cookie = _resolve_theme(request)
+        ok, tg_uid, set_cookie = _check_auth(request, cfg)
+        if not ok:
+            raise web.HTTPUnauthorized(text="Доступ закрыт")
+        uid = _resolve_uid(request, cfg, tg_uid)
+        _, today_str, week_ago_str = _now_dates(cfg)
+        dash = db.get_dashboard_stats(uid, today_str=today_str, week_ago_str=week_ago_str)
+        targets = db.list_cloud_targets(uid)
+        sidebar_html = _render_sidebar(dash, active_page="cloud")
+
+        prov_opts = "".join(
+            f"<option value='{k}'>{emoji} {html.escape(title)}</option>"
+            for k, (title, emoji) in CLOUD_PROVIDERS.items()
+        )
+        rows = "".join(
+            f"<tr><td>{t['id']}</td>"
+            f"<td>{CLOUD_PROVIDERS.get(t['provider'], (t['provider'], '☁'))[1]} <b>{html.escape(t['name'])}</b></td>"
+            f"<td><code>/{html.escape(t['folder_path'])}</code></td>"
+            f"<td>{'Авто' if t.get('auto_sync') else 'Вручную'}</td>"
+            f"<td>{html.escape(t.get('last_sync_at') or '-')}</td>"
+            f"<td>{html.escape(t.get('last_error') or 'OK')}</td>"
+            f"<td><div class='row-actions'>"
+            f"<button type='button' class='row-act' onclick='testTarget({t['id']})'>Папка/Тест</button>"
+            f"<button type='button' class='row-act' onclick='syncAllTarget({t['id']})'>Синхр. всё</button>"
+            f"<button type='button' class='row-act' onclick='delTarget({t['id']})'>Удалить</button>"
+            "</div></td></tr>"
+            for t in targets
+        )
+        tok_json = json.dumps(effective_web_token(cfg))
+        page = (
+            f"<!doctype html><html lang='ru' data-theme='{html.escape(theme)}'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Облака и синхронизация - Копилка</title>"
+            "<script src='https://telegram.org/js/telegram-web-app.js'></script>"
+            f"{THEME_HEAD_SCRIPT}<style>{CSS}</style></head><body>"
+            f"<div class='app-shell'>{sidebar_html}<main class='main-area'>"
+            "<header class='topbar'>"
+            f"<div class='brand'><button type='button' id='menuToggleBtn' class='btn menu-btn'>{ICONS['menu']}</button>"
+            f"<h1>Облака и автосинхронизация (до {cfg.max_upload_mb} МБ)</h1></div>"
+            f"<div class='topbar-actions'><a class='btn' href='/'>{ICONS['back']} К материалам</a>{theme_selector_html(theme)}</div></header>"
+            "<section class='surface'><h3 class='sec-title' style='margin-top:0'>1. Скачать файл из облака в Копилку (Google Диск, Mail.ru, Яндекс Диск, OneDrive, Dropbox)</h3>"
+            "<form id='cloudImportForm' class='filters'>"
+            "<input name='url' type='url' style='flex:1' placeholder='Вставьте публичную ссылку Google Drive / Яндекс Диск / Облако Mail.ru / OneDrive / Dropbox...' required>"
+            "<input name='tags' type='text' placeholder='#облако' style='width:140px'>"
+            "<button type='submit' class='btn-primary'>Скачать в Копилку</button></form></section>"
+            "<section class='surface'><h3 class='sec-title' style='margin-top:0'>2. Создать папку автосинхронизации в облаке</h3>"
+            "<p class='sub' style='margin-bottom:10px'>Все новые файлы, ссылки и заметки из бота и веб-витрины будут автоматически пересылаться в указанную папку. "
+            "Для Яндекс Диска и Облака Mail.ru укажите логин и пароль приложения WebDAV (или OAuth-токен для Яндекса); для Google Диска, OneDrive и Dropbox - OAuth Access Token (при наличии Refresh Token + Client ID/Secret токен обновляется автоматически).</p>"
+            "<form id='cloudTargetForm' class='filters'>"
+            f"<select name='provider'>{prov_opts}</select>"
+            "<input name='name' type='text' placeholder='Название (напр. Мой Яндекс)' required>"
+            "<input name='folder_path' type='text' value='Kopilka_Sync' placeholder='Папка в облаке' required>"
+            "<input name='auth_login' type='text' placeholder='Логин WebDAV (Яндекс/Mail.ru)'>"
+            "<input name='auth_secret' type='password' placeholder='Пароль приложения или OAuth Token' required>"
+            "<input name='refresh_token' type='password' placeholder='Refresh Token (необяз.)'>"
+            "<input name='client_id' type='text' placeholder='Client ID (необяз.)'>"
+            "<input name='client_secret' type='password' placeholder='Client Secret (необяз.)'>"
+            "<label class='btn'><input type='checkbox' name='auto_sync' value='1' checked> Автопересылка</label>"
+            "<button type='submit' class='btn-primary'>Создать папку и подключить</button></form></section>"
+            "<div class='table-card'><table class='strict'><thead><tr>"
+            "<th>ID</th><th>Облако</th><th>Папка</th><th>Режим</th><th>Последняя синхр.</th><th>Статус</th><th>Действия</th>"
+            f"</tr></thead><tbody>{rows or '<tr><td colspan=7>Подключённых облаков пока нет.</td></tr>'}</tbody></table></div>"
+            "</main></div>"
+            f"<script>window.KOPILKA_STATE={{token:{tok_json}}};</script>"
+            f"{THEME_BIND_SCRIPT}{APP_CLIENT_JS}"
+            "<script>"
+            "document.getElementById('cloudImportForm').addEventListener('submit',async e=>{"
+            "e.preventDefault();const fd=new FormData(e.target);kopilkaToast('Скачиваю файл из облака...');"
+            "try{const r=await kopilkaApi('/api/cloud/import',{method:'POST',headers:{'Content-Type':'application/json'},"
+            "body:JSON.stringify({url:fd.get('url'),tags:fd.get('tags')})});"
+            "kopilkaToast('Файл загружен (#'+r.id+': '+r.name+')');e.target.reset();}catch(err){kopilkaToast('Ошибка: '+err.message);}});"
+            "document.getElementById('cloudTargetForm').addEventListener('submit',async e=>{"
+            "e.preventDefault();const fd=new FormData(e.target);kopilkaToast('Создаю папку в облаке...');"
+            "try{const r=await kopilkaApi('/api/cloud/targets',{method:'POST',headers:{'Content-Type':'application/json'},"
+            "body:JSON.stringify({provider:fd.get('provider'),name:fd.get('name'),folder_path:fd.get('folder_path'),"
+            "auth_login:fd.get('auth_login'),auth_secret:fd.get('auth_secret'),refresh_token:fd.get('refresh_token'),"
+            "client_id:fd.get('client_id'),client_secret:fd.get('client_secret'),auto_sync:!!fd.get('auto_sync')})});"
+            "kopilkaToast(r.folder_msg||'Подключено');setTimeout(()=>location.reload(),700);}catch(err){kopilkaToast('Ошибка: '+err.message);}});"
+            "async function testTarget(id){try{const r=await kopilkaApi('/api/cloud/targets/'+id+'/test',{method:'POST'});kopilkaToast((r.ok?'OK: ':'Ошибка: ')+r.message);setTimeout(()=>location.reload(),700);}catch(err){kopilkaToast(err.message);}}"
+            "async function syncAllTarget(id){kopilkaToast('Синхронизация запущена...');try{const r=await kopilkaApi('/api/cloud/targets/'+id+'/sync-all',{method:'POST'});kopilkaToast('Отправлено: '+r.synced+' из '+r.total);setTimeout(()=>location.reload(),700);}catch(err){kopilkaToast(err.message);}}"
+            "async function delTarget(id){if(!(await kopilkaConfirm('Отключить это облако?')))return;await kopilkaApi('/api/cloud/targets/'+id,{method:'DELETE'});location.reload();}"
+            "</script></body></html>"
+        )
+        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie, req=request)
+
+    async def api_cloud_import(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        b = await request.json()
+        url = (b.get("url") or "").strip()
+        tags = normalize_tags(b.get("tags") or "")
+        if not url:
+            return web.json_response({"error": "Укажите ссылку на файл в облаке"}, status=400, headers=_cors_headers(request))
+        now, today_str, _ = _now_dates(cfg)
+        dest_dir = cfg.storage_dir / str(uid) / today_str / "cloud_imports"
+        try:
+            fpath, fname, prov = await download_from_cloud_url(url, dest_dir, cfg)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400, headers=_cors_headers(request))
+        fsize = fpath.stat().st_size
+        cat = categorize(fname, mimetypes.guess_type(fname)[0])
+        extracted = await asyncio.to_thread(extract_file_text, fpath) if fsize <= 80 * MB else None
+        summary = await summarize_item_text(extracted, cfg) if extracted else None
+        prov_title = CLOUD_PROVIDERS.get(prov, (prov, "☁"))[0]
+        fields = db.apply_rules_to_fields(
+            uid,
+            {
+                "user_id": uid,
+                "kind": "file",
+                "category": cat,
+                "name": fname,
+                "path": str(fpath),
+                "url": url,
+                "size": fsize,
+                "tags": tags,
+                "source": f"Облако: {prov_title}",
+                "extracted_text": extracted,
+                "summary": summary,
+                "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "day": today_str,
+            },
+        )
+        iid = db.add_item(**fields)
+        if (new_it := db.get_item(uid, iid)):
+            _spawn_web_bg(sync_item_to_clouds(uid, new_it, db, cfg))
+        return web.json_response({"ok": True, "id": iid, "name": fname, "size": fsize, "provider": prov}, headers=_cors_headers(request))
+
+    async def api_cloud_target_add(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        b = await request.json()
+        prov = (b.get("provider") or "").strip().lower()
+        if prov not in CLOUD_PROVIDERS:
+            return web.json_response({"error": "Неизвестный облачный провайдер"}, status=400, headers=_cors_headers(request))
+        now, _, _ = _now_dates(cfg)
+        tid = db.add_cloud_target(
+            uid,
+            prov,
+            b.get("name") or CLOUD_PROVIDERS[prov][0],
+            b.get("folder_path") or "Kopilka_Sync",
+            now.strftime("%Y-%m-%d %H:%M:%S"),
+            auth_login=b.get("auth_login"),
+            auth_secret=b.get("auth_secret"),
+            refresh_token=b.get("refresh_token"),
+            client_id=b.get("client_id"),
+            client_secret=b.get("client_secret"),
+            auto_sync=bool(b.get("auto_sync", True)),
+        )
+        target = db.get_cloud_target(uid, tid)
+        folder_ok, folder_msg = (False, "")
+        if target and b.get("verify", True):
+            folder_ok, folder_msg = await ensure_cloud_folder(target, db)
+            db.update_cloud_target(tid, last_error=None if folder_ok else folder_msg[:200])
+        return web.json_response({"ok": True, "id": tid, "folder_ok": folder_ok, "folder_msg": folder_msg}, headers=_cors_headers(request))
+
+    async def api_cloud_target_test(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        target = db.get_cloud_target(uid, int(request.match_info["id"]))
+        if not target:
+            return web.json_response({"error": "Not found"}, status=404, headers=_cors_headers(request))
+        f_ok, f_msg = await ensure_cloud_folder(target, db)
+        db.update_cloud_target(target["id"], last_error=None if f_ok else f_msg[:200])
+        return web.json_response({"ok": f_ok, "message": f_msg}, headers=_cors_headers(request))
+
+    async def api_cloud_target_sync_all(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        tid = int(request.match_info["id"])
+        if not db.get_cloud_target(uid, tid):
+            return web.json_response({"error": "Not found"}, status=404, headers=_cors_headers(request))
+        synced, total = await sync_all_items_to_target(uid, tid, db, cfg)
+        return web.json_response({"ok": True, "synced": synced, "total": total}, headers=_cors_headers(request))
+
+    async def api_cloud_target_del(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        db.delete_cloud_target(uid, int(request.match_info["id"]))
+        return web.json_response({"ok": True}, headers=_cors_headers(request))
 
     async def api_ask(request: web.Request) -> web.Response:
         ok, tg_uid, _ = _check_auth(request, cfg)
@@ -1677,6 +1957,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
     app.router.add_get("/share/{token}", share_page)
     app.router.add_get("/rules", rules_page)
     app.router.add_get("/rss", rss_page)
+    app.router.add_get("/cloud", cloud_page)
     app.router.add_get("/stats", stats_page)
     app.router.add_get("/file/{id:\\d+}", serve_file)
     app.router.add_get("/export.zip", export_zip)
@@ -1699,6 +1980,11 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
     app.router.add_post("/api/bulk", api_bulk)
     app.router.add_post("/api/trash/empty", api_trash_empty)
     app.router.add_post("/api/upload", api_upload)
+    app.router.add_post("/api/cloud/import", api_cloud_import)
+    app.router.add_post("/api/cloud/targets", api_cloud_target_add)
+    app.router.add_post("/api/cloud/targets/{id:\\d+}/test", api_cloud_target_test)
+    app.router.add_post("/api/cloud/targets/{id:\\d+}/sync-all", api_cloud_target_sync_all)
+    app.router.add_delete("/api/cloud/targets/{id:\\d+}", api_cloud_target_del)
     app.router.add_post("/api/ask", api_ask)
     app.router.add_get("/api/stats", api_stats)
     return app

@@ -482,6 +482,32 @@ async def run():
         _, _, _, og_img, r_min = parse_html_full("<html><head><meta property='og:image' content='/img/c.png'></head><body><p>" + ("слово " * 200) + "</p></body></html>", "https://site.ru/post")
         assert og_img == "https://site.ru/img/c.png" and r_min >= 1
 
+        # Новые функции v1.1: 5 облаков, страница /cloud, подписанный ZIP-экспорт, лимит 2 ГБ
+        from cloud import build_signed_export_token, verify_signed_export_token
+        from cloud_sync import detect_cloud_provider
+
+        assert detect_cloud_provider("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view") == "gdrive"
+        assert detect_cloud_provider("https://cloud.mail.ru/public/abc1/def2") == "mailru"
+        assert detect_cloud_provider("https://disk.yandex.ru/i/xyz123") == "yandex"
+        assert detect_cloud_provider("https://1drv.ms/u/s!abc123") == "onedrive"
+        assert detect_cloud_provider("https://www.dropbox.com/s/abc/test.pdf?dl=0") == "dropbox"
+
+        assert (await client.get("/cloud")).status == 200
+        r_ct = await client.post(
+            "/api/cloud/targets",
+            json={"provider": "yandex", "name": "Тест Яндекс", "folder_path": "Kopilka_Sync", "auth_login": "u", "auth_secret": "p", "verify": False},
+        )
+        assert r_ct.status == 200
+        ct_id = (await r_ct.json())["id"]
+        assert len(B.db.list_cloud_targets(42)) == 1
+        assert (await client.delete(f"/api/cloud/targets/{ct_id}")).status == 200
+        assert len(B.db.list_cloud_targets(42)) == 0
+
+        exp_sig = build_signed_export_token(B.cfg.bot_token, 42)
+        assert verify_signed_export_token(B.cfg.bot_token, 42, exp_sig)
+        r_exp = await client.get(f"/export.zip?uid=42&sig={exp_sig}")
+        assert r_exp.status == 200 and r_exp.content_type == "application/zip" and len(await r_exp.read()) > 50
+
         # JSON API по cookie после входа
         resp_api = await client.get("/api/items?tag=%23учёба")
         assert resp_api.status == 200

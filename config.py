@@ -63,7 +63,8 @@ class Config:
     gdrive_auto_upload: bool = False
     gdrive_folder_id: str | None = None
     ytdlp_enabled: bool = True
-    ytdlp_max_mb: int = 200
+    ytdlp_max_mb: int = 1024
+    max_upload_mb: int = 2048
     web_host: str = "127.0.0.1"
     web_port: int = 8088
     web_token: str | None = None
@@ -111,7 +112,7 @@ def load_config() -> Config:
         digest_time=digest_time,
         digest_send_empty=_bool("DIGEST_SEND_EMPTY", False),
         unpack_zip=_bool("UNPACK_ZIP", True),
-        unpack_max_mb=_int("UNPACK_MAX_MB", 500),
+        unpack_max_mb=_int("UNPACK_MAX_MB", 2048),
         local_api_url=_str("LOCAL_API_URL"),
         smtp_host=_str("SMTP_HOST"),
         smtp_port=_int("SMTP_PORT", 465),
@@ -131,7 +132,8 @@ def load_config() -> Config:
         gdrive_auto_upload=_bool("GDRIVE_AUTO_UPLOAD", False),
         gdrive_folder_id=_str("GDRIVE_FOLDER_ID"),
         ytdlp_enabled=_bool("YTDLP_ENABLED", True),
-        ytdlp_max_mb=_int("YTDLP_MAX_MB", 200),
+        ytdlp_max_mb=_int("YTDLP_MAX_MB", 1024),
+        max_upload_mb=_int("MAX_UPLOAD_MB", 2048),
         web_host=_str("WEB_HOST", "0.0.0.0" if os.getenv("RAILWAY_ENVIRONMENT") else "127.0.0.1") or "127.0.0.1",
         web_port=_int("WEB_PORT", _int("PORT", 8088)),
         web_token=_str("WEB_TOKEN"),

@@ -50,6 +50,14 @@ from ai_enrich import (
 )
 from archive import build_zips, extract_member, iter_zip_members, safe_name, unique_path
 from categories import CATEGORIES, categorize, find_category
+from cloud import build_signed_export_token, build_signed_file_token
+from cloud_sync import (
+    CLOUD_PROVIDERS,
+    download_from_cloud_url,
+    is_cloud_url,
+    sync_all_items_to_target,
+    sync_item_to_clouds,
+)
 from config import MB, Config, load_config
 from db import DB, extract_tags, normalize_tags
 from extractor import IMAGE_OCR_EXTENSIONS, extract_file_text
@@ -120,6 +128,7 @@ COMMANDS = [
     BotCommand(command="review", description="Быстрый разбор Входящих"),
     BotCommand(command="ask", description="Спросить Копилку (ИИ-поиск)"),
     BotCommand(command="rss", description="RSS-подписки и авто-сбор"),
+    BotCommand(command="cloud", description="Облака (5 сервисов) и автосинк"),
     BotCommand(command="today", description="Материалы за сегодня"),
     BotCommand(command="day", description="Материалы за дату"),
     BotCommand(command="list", description="Последние материалы"),
@@ -311,8 +320,9 @@ def item_line(it: dict) -> str:
     return f"{emoji} <code>{it['id']}</code> {when} - {body}{folder}{src}{tags}"
 
 
-def item_actions_kb(item_id: int, *, media_dl: bool = False) -> InlineKeyboardMarkup:
+def item_actions_kb(item_id: int, *, media_dl: bool = False, cloud_dl: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
+    kb.button(text="⬇ Скачать", callback_data=f"act:dl:{item_id}")
     kb.button(text="⭐", callback_data=f"act:fav:{item_id}")
     kb.button(text="📁 Категория", callback_data=f"act:cat:{item_id}")
     kb.button(text="🏷 Тег", callback_data=f"act:tag:{item_id}")
@@ -323,6 +333,8 @@ def item_actions_kb(item_id: int, *, media_dl: bool = False) -> InlineKeyboardMa
     if cfg.web_public_url and cfg.web_public_url.lower().startswith("https://"):
         base = cfg.web_public_url.rstrip("/")
         kb.button(text="🌐 Карточка", web_app=WebAppInfo(url=f"{base}/item/{item_id}"))
+    if cloud_dl:
+        kb.button(text="☁ Скачать из облака", callback_data=f"clouddl:{item_id}")
     if media_dl and cfg.ytdlp_enabled:
         kb.button(text="🎬 Скачать видео", callback_data=f"ytdl:v:{item_id}")
         kb.button(text="🎧 Скачать аудио", callback_data=f"ytdl:a:{item_id}")
@@ -671,16 +683,23 @@ async def store_file(
     urls = extract_urls(message) if caption else []
     if urls:
         saved_ids, dup_ids = save_links(uid, urls, caption, ts, tags=tags_str, source=source, source_url=source_url)
-        for lid, lurl in zip(saved_ids, [u for u in urls if db.get_item(uid, saved_ids[0])] if saved_ids else []):
-            _spawn_bg(enrich_saved_link(uid, lid, lurl, day, ts))
+        for lid in saved_ids:
+            lit = db.get_item(uid, lid)
+            if lit and lit.get("url"):
+                _spawn_bg(enrich_saved_link(uid, lid, lit["url"], day, ts))
+                _spawn_bg(sync_item_to_clouds(uid, lit, db, cfg))
         if saved_ids:
             reply += f"\n🔗 Из подписи сохранено ссылок: {len(saved_ids)}"
         if dup_ids:
             reply += f"\n♻️ Дубликаты ссылок: {', '.join(f'<code>{i}</code>' for i in dup_ids)}"
 
     await sync_obsidian_for_day(uid, day)
+    if (saved_it := db.get_item(uid, item_id)):
+        _spawn_bg(sync_item_to_clouds(uid, saved_it, db, cfg))
     if path is not None:
         _spawn_bg(enrich_saved_media_ai(uid, item_id, path, mime, tg_type, day, extracted, message))
+    elif size and size > cfg.tg_download_limit and cfg.web_public_url:
+        reply += f"\n💡 Файлы до <b>{cfg.max_upload_mb} МБ (2 ГБ)</b> можно загрузить через веб-витрину: {cfg.web_public_url}"
 
     if message.media_group_id:
         await _queue_media_group_reply(message, reply)
@@ -798,9 +817,12 @@ async def show_menu(m: Message, uid: int):
         kb.button(text="🏷 Все теги", callback_data="tags:all")
     if cnts["trash"]:
         kb.button(text=f"🗑 Корзина ({cnts['trash']})", callback_data="menu:trash")
+    kb.button(text="⬇ Скачать всё (ZIP)", callback_data="dl:all")
     kb.button(text="📬 Дайджест сейчас", callback_data="digest")
     if cfg.web_public_url and cfg.web_public_url.lower().startswith("https://"):
-        kb.button(text="🌐 Витрина (Mini App)", web_app=WebAppInfo(url=cfg.web_public_url))
+        base_u = cfg.web_public_url.rstrip("/")
+        kb.button(text="🌐 Витрина (Mini App)", web_app=WebAppInfo(url=base_u))
+        kb.button(text="☁ Облака (5 сервисов)", web_app=WebAppInfo(url=f"{base_u}/cloud"))
     kb.button(text="🧹 Очистить всё", callback_data="clear:ask")
     kb.adjust(2)
     total = sum(stats.values())
@@ -1576,29 +1598,37 @@ async def on_text(m: Message):
             it = db.get_item(uid, item_id)
             if it and it.get("url"):
                 _spawn_bg(enrich_saved_link(uid, item_id, it["url"], day, ts))
+                _spawn_bg(sync_item_to_clouds(uid, it, db, cfg))
 
         kb = None
         if len(saved_ids) == 1:
             first_item = db.get_item(uid, saved_ids[0])
             media_dl = bool(first_item and is_media_url(first_item.get("url")))
-            kb = item_actions_kb(saved_ids[0], media_dl=media_dl)
+            cloud_dl = bool(first_item and is_cloud_url(first_item.get("url") or ""))
+            kb = item_actions_kb(saved_ids[0], media_dl=media_dl, cloud_dl=cloud_dl)
         await m.reply("\n".join(parts), reply_markup=kb)
     else:
         summary = await summarize_item_text(m.text, cfg) if len(m.text or "") >= 300 else None
-        item_id = db.add_item(
-            user_id=uid,
-            kind="note",
-            category="notes",
-            name=m.text[:60],
-            text=m.text,
-            tags=tags_str,
-            source=source,
-            source_url=source_url,
-            summary=summary,
-            created_at=ts.strftime("%Y-%m-%d %H:%M:%S"),
-            day=day,
+        fields = db.apply_rules_to_fields(
+            uid,
+            {
+                "user_id": uid,
+                "kind": "note",
+                "category": "notes",
+                "name": m.text[:60],
+                "text": m.text,
+                "tags": tags_str,
+                "source": source,
+                "source_url": source_url,
+                "summary": summary,
+                "created_at": ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "day": day,
+            },
         )
+        item_id = db.add_item(**fields)
         await sync_obsidian_for_day(uid, day)
+        if (note_it := db.get_item(uid, item_id)):
+            _spawn_bg(sync_item_to_clouds(uid, note_it, db, cfg))
         reply = f"✅ 📝 Заметка сохранена · ID <code>{item_id}</code>"
         if source:
             reply += f"\n↩️ Источник: {h(source)}"
@@ -1674,6 +1704,158 @@ async def cb_day_mail(c: CallbackQuery):
 async def cb_digest(c: CallbackQuery):
     await c.answer("Формирую дайджест…")
     await c.message.answer(await send_digest(c.from_user.id, manual=True))
+
+
+@router.callback_query(F.data.startswith("act:dl:"))
+async def cb_act_dl(c: CallbackQuery):
+    item_id = int(c.data.split(":")[2])
+    uid = c.from_user.id
+    it = db.get_item(uid, item_id)
+    if not it:
+        await c.answer("Материал не найден", show_alert=False)
+        return
+    await c.answer("Готовлю скачивание...")
+    p = Path(it["path"]) if it.get("path") else None
+    if p and p.exists():
+        fsize = p.stat().st_size
+        if fsize <= cfg.tg_upload_limit:
+            await send_item(c.message.chat.id, it)
+        if cfg.web_public_url:
+            sig = build_signed_file_token(cfg.bot_token, item_id)
+            dl_url = f"{cfg.web_public_url.rstrip('/')}/file/{item_id}?dl=1&sig={sig}"
+            await c.message.answer(f"⬇ Прямая ссылка для скачивания на ПК/телефон ({fmt_size(fsize)}):\n{dl_url}")
+    else:
+        await send_item(c.message.chat.id, it)
+
+
+@router.callback_query(F.data == "dl:all")
+async def cb_dl_all(c: CallbackQuery):
+    uid = c.from_user.id
+    items = db.list_items(uid, status="active")
+    if not items:
+        await c.answer("Копилка пуста", show_alert=False)
+        return
+    await c.answer("Собираю архив...")
+    if cfg.web_public_url:
+        sig = build_signed_export_token(cfg.bot_token, uid)
+        url = f"{cfg.web_public_url.rstrip('/')}/export.zip?uid={uid}&sig={sig}"
+        await c.message.answer(f"⬇ <b>Скачать все материалы одним ZIP-архивом (ПК / телефон):</b>\n{url}")
+    files = [i for i in items if i.get("path") and Path(i["path"]).exists() and i["kind"] in ("file", "link")]
+    texts = [i for i in items if i["kind"] in ("link", "note")]
+    total_sz = sum(Path(i["path"]).stat().st_size for i in files)
+    if total_sz <= cfg.tg_upload_limit:
+        await send_zip_for_items(c.message.chat.id, items, f"Копилка_всё_{now_local():%Y-%m-%d}")
+
+
+@router.callback_query(F.data.startswith("clouddl:"))
+async def cb_cloud_dl(c: CallbackQuery):
+    item_id = int(c.data.split(":")[1])
+    uid = c.from_user.id
+    it = db.get_item(uid, item_id)
+    if not it or not it.get("url"):
+        await c.answer("Ссылка не найдена", show_alert=False)
+        return
+    await c.answer("Скачиваю из облака...")
+    status_msg = await c.message.answer("☁ Скачиваю файл из облака в Копилку...")
+    ts = now_local()
+    day = ts.strftime("%Y-%m-%d")
+    try:
+        fpath, fname, prov = await download_from_cloud_url(it["url"], cfg.storage_dir / str(uid) / day / "cloud_imports", cfg)
+        fsize = fpath.stat().st_size
+        cat = categorize(fname, mimetypes.guess_type(fname)[0])
+        prov_title = CLOUD_PROVIDERS.get(prov, (prov, "☁"))[0]
+        new_id = db.add_item(
+            user_id=uid,
+            kind="file",
+            category=cat,
+            name=fname,
+            path=str(fpath),
+            url=it["url"],
+            size=fsize,
+            tags=it.get("tags"),
+            source=f"Облако: {prov_title}",
+            created_at=ts.strftime("%Y-%m-%d %H:%M:%S"),
+            day=day,
+        )
+        if (new_it := db.get_item(uid, new_id)):
+            _spawn_bg(sync_item_to_clouds(uid, new_it, db, cfg))
+        sig = build_signed_file_token(cfg.bot_token, new_id)
+        dl_hint = f"\n⬇ Скачать: {cfg.web_public_url.rstrip('/')}/file/{new_id}?dl=1&sig={sig}" if cfg.web_public_url else ""
+        await status_msg.edit_text(
+            f"✅ Скачано из <b>{h(prov_title)}</b>: <b>{h(fname)}</b> ({fmt_size(fsize)}) · ID <code>{new_id}</code>{dl_hint}",
+            reply_markup=item_actions_kb(new_id),
+        )
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Не удалось скачать из облака: {h(str(e)[:250])}")
+
+
+@router.message(Command("cloud"))
+async def cmd_cloud(m: Message, command: CommandObject):
+    uid = m.from_user.id
+    args = (command.args or "").strip().split(maxsplit=1)
+    sub = args[0].lower() if args else "list"
+    if sub == "get" and len(args) == 2:
+        url = args[1].strip()
+        st = await m.answer("☁ Скачиваю файл из облака...")
+        ts = now_local()
+        day = ts.strftime("%Y-%m-%d")
+        try:
+            fpath, fname, prov = await download_from_cloud_url(url, cfg.storage_dir / str(uid) / day / "cloud_imports", cfg)
+            fsize = fpath.stat().st_size
+            cat = categorize(fname, mimetypes.guess_type(fname)[0])
+            prov_title = CLOUD_PROVIDERS.get(prov, (prov, "☁"))[0]
+            new_id = db.add_item(
+                user_id=uid,
+                kind="file",
+                category=cat,
+                name=fname,
+                path=str(fpath),
+                url=url,
+                size=fsize,
+                source=f"Облако: {prov_title}",
+                created_at=ts.strftime("%Y-%m-%d %H:%M:%S"),
+                day=day,
+            )
+            if (new_it := db.get_item(uid, new_id)):
+                _spawn_bg(sync_item_to_clouds(uid, new_it, db, cfg))
+            await st.edit_text(
+                f"✅ Файл из <b>{h(prov_title)}</b> сохранён: <b>{h(fname)}</b> ({fmt_size(fsize)}) · ID <code>{new_id}</code>",
+                reply_markup=item_actions_kb(new_id),
+            )
+        except Exception as e:
+            await st.edit_text(f"❌ Ошибка скачивания: {h(str(e)[:250])}")
+        return
+
+    if sub == "sync":
+        targets = db.list_cloud_targets(uid, enabled_only=True)
+        if not targets:
+            await m.answer("Нет подключённых облаков. Настройте их в веб-витрине -> раздел «Облака».")
+            return
+        st = await m.answer(f"☁ Синхронизирую материалы в {len(targets)} облак(о/а)...")
+        total_ok = 0
+        for t in targets:
+            ok_cnt, _ = await sync_all_items_to_target(uid, t["id"], db, cfg)
+            total_ok += ok_cnt
+        await st.edit_text(f"✅ Синхронизация завершена. Выгружено материалов: <b>{total_ok}</b>.")
+        return
+
+    targets = db.list_cloud_targets(uid)
+    kb = InlineKeyboardBuilder()
+    if cfg.web_public_url and cfg.web_public_url.lower().startswith("https://"):
+        kb.button(text="☁ Настроить облака (Mini App)", web_app=WebAppInfo(url=f"{cfg.web_public_url.rstrip('/')}/cloud"))
+    lines = [
+        f"<code>{t['id']}</code> · {CLOUD_PROVIDERS.get(t['provider'], (t['provider'], '☁'))[1]} <b>{h(t['name'])}</b> -> <code>/{h(t['folder_path'])}</code> ({'Авто' if t['auto_sync'] else 'Вручную'})"
+        for t in targets
+    ]
+    body = "\n".join(lines) if lines else "Подключённых облачных папок пока нет."
+    await m.answer(
+        f"<b>☁ Облака и автосинхронизация (Google Диск, Mail.ru, Яндекс Диск, OneDrive, Dropbox)</b>\n\n"
+        f"{body}\n\n"
+        "Команды:\n"
+        "<code>/cloud get ССЫЛКА</code> - скачать файл из любого из 5 облаков (до 2 ГБ)\n"
+        "<code>/cloud sync</code> - синхронизировать все материалы сейчас",
+        reply_markup=kb.as_markup() if kb.buttons else None,
+    )
 
 
 @router.callback_query(F.data.startswith("act:del:"))

@@ -81,23 +81,32 @@ def build_zips(files: list[dict], texts: list[dict], out_dir: Path, label: str, 
             zf.close()
         p = out_dir / f"{label}_part{len(parts) + 1}.zip"
         parts.append(p)
-        zf = zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED, compresslevel=6)
+        zf = zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True)
         size = 0
 
-    new_part()
-    assert zf is not None
-    if texts:
-        data = render_text_index(texts)
-        zf.writestr("Ссылки и заметки.md", data)
-        size += len(data.encode())
-    for it in files:
-        fsize = Path(it["path"]).stat().st_size
-        if size and size + fsize > part_limit:
-            new_part()
-        method = zipfile.ZIP_STORED if it["category"] in PRECOMPRESSED else zipfile.ZIP_DEFLATED
-        zf.write(it["path"], _arcname(it, used), compress_type=method)
-        size += fsize
-    zf.close()
+    try:
+        new_part()
+        assert zf is not None
+        if texts:
+            data = render_text_index(texts)
+            zi = zipfile.ZipInfo("Ссылки и заметки.md")
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.flag_bits |= 0x800
+            zf.writestr(zi, data.encode("utf-8"))
+            size += len(data.encode("utf-8"))
+        for it in files:
+            fpath = Path(it["path"])
+            if not fpath.exists():
+                continue
+            fsize = fpath.stat().st_size
+            if size and size + fsize > part_limit:
+                new_part()
+            method = zipfile.ZIP_STORED if it["category"] in PRECOMPRESSED else zipfile.ZIP_DEFLATED
+            zf.write(fpath, _arcname(it, used), compress_type=method)
+            size += fsize
+    finally:
+        if zf:
+            zf.close()
 
     if len(parts) == 1:
         single = parts[0].with_name(f"{label}.zip")
