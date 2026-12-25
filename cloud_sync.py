@@ -620,3 +620,197 @@ async def sync_all_items_to_target(user_id: int, target_id: int, db, cfg: Config
         if res > 0:
             ok_cnt += 1
     return ok_cnt, len(items)
+
+
+# =====================================================================
+# 3. ДВУСТОРОННЯЯ СИНХРОНИЗАЦИЯ: ОБЛАКО/Inbox -> КОПИЛКА
+# =====================================================================
+
+async def pull_from_cloud_target(user_id: int, target: dict, db, cfg: Config) -> int:
+    """Забирает новые файлы из подпапки <folder_path>/Inbox подключённого облака в Копилку."""
+    import mimetypes
+    import xml.etree.ElementTree as ET
+    from categories import categorize
+    from extractor import extract_file_text
+
+    prov = target["provider"]
+    folder = (target.get("folder_path") or "Kopilka_Sync").strip("/")
+    inbox_rel = f"{folder}/Inbox"
+    login = (target.get("auth_login") or "").strip()
+    secret = (target.get("auth_secret") or "").strip()
+    now = datetime.now(cfg.tz)
+    day_str = now.strftime("%Y-%m-%d")
+    dest_dir = cfg.storage_dir / str(user_id) / day_str / "cloud_inbox"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = cfg.max_upload_mb * MB
+    timeout = aiohttp.ClientTimeout(total=600, connect=20, sock_read=90)
+    imported = 0
+
+    def _already_imported(key: str) -> bool:
+        return db.find_by_file_unique_id(user_id, key) is not None
+
+    async def _save_stream(resp: aiohttp.ClientResponse, fname: str, fuid: str) -> bool:
+        nonlocal imported
+        clean = safe_name(fname)
+        dest = unique_path(dest_dir / clean)
+        written = 0
+        try:
+            with open(dest, "wb") as fp:
+                async for ch in resp.content.iter_chunked(CHUNK_SIZE):
+                    written += len(ch)
+                    if written > max_bytes:
+                        raise ValueError("limit")
+                    fp.write(ch)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            return False
+        cat = categorize(clean, mimetypes.guess_type(clean)[0])
+        extracted = await asyncio.to_thread(extract_file_text, dest) if written <= 80 * MB else None
+        prov_title = CLOUD_PROVIDERS.get(prov, (prov, "☁"))[0]
+        fields = db.apply_rules_to_fields(
+            user_id,
+            {
+                "user_id": user_id,
+                "kind": "file",
+                "category": cat,
+                "name": clean,
+                "path": str(dest),
+                "size": written,
+                "file_unique_id": fuid,
+                "source": f"Inbox облака: {prov_title}",
+                "extracted_text": extracted,
+                "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "day": day_str,
+            },
+        )
+        db.add_item(**fields)
+        imported += 1
+        return True
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            if prov in ("yandex", "mailru"):
+                if prov == "yandex" and not login and secret:
+                    headers = {"Authorization": f"OAuth {secret}"}
+                    async with session.get(
+                        "https://cloud-api.yandex.net/v1/disk/resources",
+                        params={"path": f"disk:/{inbox_rel}", "limit": "50"},
+                        headers=headers,
+                    ) as r:
+                        if r.status >= 400:
+                            return 0
+                        items_list = ((await r.json()).get("_embedded") or {}).get("items") or []
+                    for it in items_list:
+                        if it.get("type") != "file":
+                            continue
+                        fuid = f"yd:{it.get('md5') or it.get('path')}"
+                        if _already_imported(fuid):
+                            continue
+                        dl_url = it.get("file")
+                        if dl_url:
+                            async with session.get(dl_url) as fr:
+                                if fr.status < 400:
+                                    await _save_stream(fr, it.get("name") or "file", fuid)
+                elif login and secret:
+                    base_url = "https://webdav.yandex.ru" if prov == "yandex" else "https://webdav.cloud.mail.ru"
+                    headers = {"Authorization": _webdav_auth_header(login, secret), "Depth": "1"}
+                    url = f"{base_url.rstrip('/')}/{_encode_rel_path(inbox_rel)}/"
+                    async with session.request("PROPFIND", url, headers=headers) as r:
+                        if r.status >= 400:
+                            return 0
+                        xml_txt = await r.text()
+                    root = ET.fromstring(xml_txt)
+                    for resp_el in root.iter():
+                        if not resp_el.tag.lower().endswith("response"):
+                            continue
+                        href = ""
+                        is_col = False
+                        for ch in resp_el.iter():
+                            t = ch.tag.lower()
+                            if t.endswith("href") and not href:
+                                href = (ch.text or "").strip()
+                            elif t.endswith("collection"):
+                                is_col = True
+                        if is_col or not href or href.rstrip("/").endswith(quote("Inbox")):
+                            continue
+                        fname = unquote(href.rstrip("/").split("/")[-1])
+                        fuid = f"wd:{prov}:{href}"
+                        if not fname or _already_imported(fuid):
+                            continue
+                        full_get = href if href.startswith("http") else f"{base_url.rstrip('/')}/{href.lstrip('/')}"
+                        async with session.get(full_get, headers={"Authorization": _webdav_auth_header(login, secret)}) as fr:
+                            if fr.status < 400:
+                                await _save_stream(fr, fname, fuid)
+
+            elif prov == "gdrive":
+                tok = await _refresh_oauth_token(target, db, session)
+                if not tok:
+                    return 0
+                inbox_id = await _gdrive_ensure_folder_id(session, tok, inbox_rel)
+                headers = {"Authorization": f"Bearer {tok}"}
+                async with session.get(
+                    "https://www.googleapis.com/drive/v3/files",
+                    params={"q": f"'{inbox_id}' in parents and trashed=false and mimeType!='application/vnd.google-apps.folder'", "fields": "files(id,name)", "pageSize": "30"},
+                    headers=headers,
+                ) as r:
+                    if r.status >= 400:
+                        return 0
+                    files = (await r.json()).get("files") or []
+                for f in files:
+                    fuid = f"gd:{f['id']}"
+                    if _already_imported(fuid):
+                        continue
+                    async with session.get(f"https://www.googleapis.com/drive/v3/files/{f['id']}?alt=media", headers=headers) as fr:
+                        if fr.status < 400:
+                            await _save_stream(fr, f.get("name") or "file", fuid)
+
+            elif prov == "onedrive":
+                tok = await _refresh_oauth_token(target, db, session)
+                if not tok:
+                    return 0
+                headers = {"Authorization": f"Bearer {tok}"}
+                async with session.get(f"https://graph.microsoft.com/v1.0/me/drive/root:/{_encode_rel_path(inbox_rel)}:/children", headers=headers) as r:
+                    if r.status >= 400:
+                        return 0
+                    entries = (await r.json()).get("value") or []
+                for e in entries:
+                    if "file" not in e:
+                        continue
+                    fuid = f"od:{e.get('id')}"
+                    dl = e.get("@microsoft.graph.downloadUrl")
+                    if not dl or _already_imported(fuid):
+                        continue
+                    async with session.get(dl) as fr:
+                        if fr.status < 400:
+                            await _save_stream(fr, e.get("name") or "file", fuid)
+
+            elif prov == "dropbox":
+                tok = await _refresh_oauth_token(target, db, session)
+                if not tok:
+                    return 0
+                async with session.post(
+                    "https://api.dropboxapi.com/2/files/list_folder",
+                    json={"path": f"/{inbox_rel}"},
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                ) as r:
+                    if r.status >= 400:
+                        return 0
+                    entries = (await r.json()).get("entries") or []
+                for e in entries:
+                    if e.get(".tag") != "file":
+                        continue
+                    fuid = f"dbx:{e.get('id') or e.get('path_lower')}"
+                    if _already_imported(fuid):
+                        continue
+                    async with session.post(
+                        "https://content.dropboxapi.com/2/files/download",
+                        headers={"Authorization": f"Bearer {tok}", "Dropbox-API-Arg": json.dumps({"path": e["path_lower"]})},
+                    ) as fr:
+                        if fr.status < 400:
+                            await _save_stream(fr, e.get("name") or "file", fuid)
+
+        db.update_cloud_target(target["id"], last_sync_at=now.strftime("%Y-%m-%d %H:%M:%S"), last_error=None)
+    except Exception as e:
+        log.debug("pull_from_cloud_target error (%s): %s", target["id"], e)
+    return imported
+

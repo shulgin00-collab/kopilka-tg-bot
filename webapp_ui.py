@@ -45,6 +45,11 @@ ICONS: dict[str, str] = {
     "split": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><rect x='2' y='2.5' width='12' height='11' rx='1.2'/><path d='M9.5 2.5v11'/></svg>",
     "folder": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3V4.2z'/></svg>",
     "cloud": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M4.5 12.5h7.3a2.7 2.7 0 0 0 .4-5.37A3.8 3.8 0 0 0 4.9 6.2a2.6 2.6 0 0 0-.4 6.3z'/></svg>",
+    "lock": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><rect x='3' y='7.2' width='10' height='6.6' rx='1.4'/><path d='M5.2 7.2V5.3a2.8 2.8 0 0 1 5.6 0v1.9'/></svg>",
+    "kanban": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><rect x='2' y='2.5' width='3.2' height='11' rx='0.7'/><rect x='6.4' y='2.5' width='3.2' height='7.5' rx='0.7'/><rect x='10.8' y='2.5' width='3.2' height='9.5' rx='0.7'/></svg>",
+    "calendar": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><rect x='2' y='3.2' width='12' height='10.6' rx='1.3'/><path d='M2 6.5h12M5.2 2v2.4M10.8 2v2.4'/></svg>",
+    "graph": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><circle cx='3.5' cy='4' r='1.7'/><circle cx='12.5' cy='4.5' r='1.7'/><circle cx='8' cy='12.5' r='1.7'/><path d='M5 4.2l5.8.2M4.4 5.4l2.7 5.5M11.6 6l-2.7 4.9'/></svg>",
+    "audio": "<svg class='ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.4'><path d='M2.5 9.8V6.2h2.7l3.3-2.8v9.2L5.2 9.8H2.5zm8.2-3.6a3.5 3.5 0 0 1 0 3.6m1.8-5.2a5.8 5.8 0 0 1 0 6.8'/></svg>",
 }
 
 
@@ -1113,6 +1118,117 @@ h3.sec-title { margin: 14px 0 8px; font-size: 15px; font-weight: 600; }
   color: var(--accent);
   cursor: pointer;
 }
+
+/* v1.2-v2.0: Акцентные цвета, масштаб шрифта, Fluent Reveal, Канбан, Календарь, Status/Tab Bar, Прогресс-бар */
+html[data-accent="emerald"] { --accent: #0f766e; --accent-hover: #115e59; --accent-soft: rgba(15, 118, 110, 0.12); }
+html[data-accent="slate"] { --accent: #475569; --accent-hover: #334155; --accent-soft: rgba(71, 85, 105, 0.13); }
+html[data-accent="violet"] { --accent: #6d28d9; --accent-hover: #5b21b6; --accent-soft: rgba(109, 40, 217, 0.12); }
+html[data-accent="amber"] { --accent: #b45309; --accent-hover: #92400e; --accent-soft: rgba(180, 83, 9, 0.12); }
+
+html[data-scale="compact"] body { font-size: 12.5px; }
+html[data-scale="large"] body { font-size: 15.5px; }
+
+.card:hover, .btn:hover { box-shadow: 0 0 0 1px var(--accent-soft), var(--shadow-sm); }
+.nav-item.drop-target { background: var(--accent-soft); outline: 2px dashed var(--accent); }
+
+/* Прогресс-бар чанковой загрузки */
+.upload-progress {
+  display: none;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+}
+.upload-progress.show { display: block; }
+.progress-track { width: 100%; height: 7px; border-radius: 99px; background: var(--border-strong); overflow: hidden; margin-top: 6px; }
+.progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.15s ease; }
+
+/* Канбан */
+.kanban-board { display: grid; grid-template-columns: repeat(3, minmax(240px, 1fr)); gap: 14px; align-items: start; }
+.kanban-col {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px;
+  min-height: 280px;
+}
+.kanban-col.drag-over { border-color: var(--accent); background: var(--accent-soft); }
+.kanban-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; font-size: 14px; }
+.kanban-list { display: flex; flex-direction: column; gap: 9px; }
+@media (max-width: 860px) { .kanban-board { grid-template-columns: 1fr; } }
+
+/* Календарь / Таймлайн */
+.cal-day { margin-bottom: 16px; }
+.cal-date { font-size: 14.5px; font-weight: 650; color: var(--accent); margin: 0 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+
+/* Markdown-тулбар и чек-листы */
+.md-toolbar { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.md-toolbar button { padding: 3px 8px; font-size: 12px; }
+
+/* Строка статуса Windows 11 (ПК) и Bottom Tab Bar (мобильные) */
+.status-bar {
+  position: fixed;
+  left: 248px;
+  right: 0;
+  bottom: 0;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--sidebar-bg);
+  backdrop-filter: var(--backdrop);
+  border-top: 1px solid var(--border);
+}
+.status-bar .st-right { display: flex; align-items: center; gap: 8px; }
+.accent-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  cursor: pointer;
+  display: inline-block;
+  padding: 0;
+}
+.bottom-tabs { display: none; }
+@media (max-width: 920px) { .status-bar { left: 0; } }
+@media (max-width: 680px) {
+  .status-bar { display: none; }
+  .bottom-tabs {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 65;
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    background: var(--surface-solid);
+    border-top: 1px solid var(--border-strong);
+    padding: 4px 2px env(safe-area-inset-bottom, 4px);
+    box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.08);
+  }
+  .bottom-tabs a, .bottom-tabs button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 5px 2px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    text-decoration: none;
+  }
+  .bottom-tabs a.active, .bottom-tabs button.active { color: var(--accent); font-weight: 600; }
+}
+
+/* Граф связей */
+.graph-canvas { width: 100%; height: 540px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-solid); }
 """
 
 THEME_HEAD_SCRIPT = (
@@ -1126,6 +1242,8 @@ THEME_HEAD_SCRIPT = (
     "if(m&&valid[m[1]]){document.documentElement.dataset.theme=m[1];localStorage.setItem('kopilka_theme',m[1]);return;}"
     "var s=localStorage.getItem('kopilka_theme');"
     "if(s&&valid[s]){document.documentElement.dataset.theme=s;document.cookie='kopilka_theme='+s+'; path=/; max-age=31536000; SameSite=Lax';}"
+    "var ac=localStorage.getItem('kopilka_accent');if(ac)document.documentElement.dataset.accent=ac;"
+    "var sc=localStorage.getItem('kopilka_scale');if(sc)document.documentElement.dataset.scale=sc;"
     "}catch(e){}"
     "})();"
     "</script>"
@@ -1286,7 +1404,20 @@ APP_CLIENT_JS = r"""
     const ids = Array.from(selectedIds);
     if (!ids.length) return;
     if (action === 'zip') {
-      location.href = '/export.zip?ids=' + ids.join(',');
+      downloadSmart('/export.zip?ids=' + ids.join(','), 'Kopilka_selected.zip');
+      return;
+    }
+    if (action === 'bundle') {
+      const title = prompt('Название общей подборки:', 'Подборка Копилки') || 'Подборка Копилки';
+      try {
+        const r = await api('/api/share-bundle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids, title, hours: 168 })
+        });
+        const fullUrl = location.origin + r.url;
+        navigator.clipboard.writeText(fullUrl).then(() => toast('Ссылка на подборку скопирована: ' + fullUrl)).catch(() => prompt('Ссылка на подборку:', fullUrl));
+      } catch (err) { toast('Ошибка: ' + err.message); }
       return;
     }
     let value = null;
@@ -1638,8 +1769,70 @@ APP_CLIENT_JS = r"""
     if (m) m.classList.remove('open');
   };
 
+  async function uploadFileChunked(file, extraMeta) {
+    const CHUNK = 5 * 1024 * 1024;
+    const prog = document.getElementById('uploadProgress');
+    const fill = document.getElementById('uploadProgressFill');
+    const lbl = document.getElementById('uploadProgressLabel');
+    if (prog) prog.classList.add('show');
+    const started = Date.now();
+    const initRes = await api('/api/upload/init', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, size: file.size, mime: file.type || '' })
+    });
+    const uid = initRes.upload_id;
+    let offset = 0;
+    while (offset < file.size) {
+      const slice = file.slice(offset, Math.min(file.size, offset + CHUNK));
+      let tries = 0;
+      while (true) {
+        try {
+          await api('/api/upload/chunk?upload_id=' + encodeURIComponent(uid) + '&offset=' + offset, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: slice
+          });
+          break;
+        } catch (err) {
+          tries++;
+          if (tries >= 3) throw err;
+          await new Promise(r => setTimeout(r, 800 * tries));
+        }
+      }
+      offset += slice.size;
+      const pct = Math.min(100, Math.round((offset * 100) / Math.max(1, file.size)));
+      const sec = Math.max(0.2, (Date.now() - started) / 1000);
+      const speed = ((offset / (1024 * 1024)) / sec).toFixed(1);
+      if (fill) fill.style.width = pct + '%';
+      if (lbl) lbl.textContent = file.name + ': ' + pct + '% (' + speed + ' МБ/с)';
+    }
+    return await api('/api/upload/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ upload_id: uid }, extraMeta || {}))
+    });
+  }
+
   async function sendUpload(fd) {
     try {
+      const files = fd.getAll('file').filter(f => f && f.size > 0);
+      if (files.length && files.some(f => f.size > 8 * 1024 * 1024)) {
+        const meta = {
+          text: fd.get('text') || '',
+          tags: fd.get('tags') || '',
+          collection: fd.get('collection') || ''
+        };
+        let lastId = 0;
+        for (const f of files) {
+          const r = await uploadFileChunked(f, meta);
+          lastId = r.id;
+        }
+        toast('Загружено по чанкам (#' + lastId + ')');
+        closeUploadModal();
+        setTimeout(() => location.reload(), 400);
+        return;
+      }
       const r = await api('/api/upload', { method: 'POST', body: fd });
       toast('Сохранено в Копилку (#' + r.id + ')');
       closeUploadModal();
@@ -1824,12 +2017,97 @@ APP_CLIENT_JS = r"""
     }
   });
 
-  // Режим чистого чтения (Reader Mode) на странице /item/{id}
+  // Режим чистого чтения (Reader Mode) + Озвучка TTS + Акцент/Масштаб + Drag-to-Organize + Канбан + PWA
   window.toggleReaderMode = function() {
     document.body.classList.toggle('reader-mode');
     const on = document.body.classList.contains('reader-mode');
     toast(on ? 'Режим чистого чтения включён' : 'Обычный режим');
   };
+
+  window.speakText = function(elId) {
+    if (!('speechSynthesis' in window)) { toast('Озвучивание не поддерживается этим браузером'); return; }
+    if (window.speechSynthesis.speaking) {
+      window.speechSynthesis.cancel();
+      toast('Озвучивание остановлено');
+      return;
+    }
+    const el = document.getElementById(elId || 'rawText');
+    const txt = el ? el.textContent.trim().slice(0, 6000) : '';
+    if (!txt) return;
+    const u = new SpeechSynthesisUtterance(txt);
+    u.lang = 'ru-RU';
+    window.speechSynthesis.speak(u);
+    toast('Озвучивание запущено (нажмите ещё раз для стопа)');
+  };
+
+  window.setAccent = function(ac) {
+    document.documentElement.dataset.accent = ac;
+    try { localStorage.setItem('kopilka_accent', ac); } catch (e) {}
+  };
+  window.setScale = function(sc) {
+    document.documentElement.dataset.scale = sc;
+    try { localStorage.setItem('kopilka_scale', sc); } catch (e) {}
+  };
+
+  window.mdInsert = function(taId, prefix, suffix) {
+    const ta = document.getElementById(taId);
+    if (!ta) return;
+    const s = ta.selectionStart || 0, e = ta.selectionEnd || 0;
+    const sel = ta.value.slice(s, e);
+    ta.value = ta.value.slice(0, s) + prefix + sel + (suffix || '') + ta.value.slice(e);
+    ta.focus();
+  };
+
+  // Drag-to-Organize (перетаскивание карточек/строк на пункты боковой панели и колонки Канбана)
+  document.addEventListener('dragstart', (e) => {
+    const row = e.target && e.target.closest ? e.target.closest('[data-item-row]') : null;
+    if (row && e.dataTransfer) {
+      e.dataTransfer.setData('text/kopilka-id', row.dataset.itemRow);
+    }
+  });
+
+  document.querySelectorAll('[data-drop-action]').forEach(el => {
+    el.addEventListener('dragover', (e) => {
+      if (e.dataTransfer && e.dataTransfer.types.includes('text/kopilka-id')) {
+        e.preventDefault();
+        el.classList.add('drop-target', 'drag-over');
+      }
+    });
+    el.addEventListener('dragleave', () => el.classList.remove('drop-target', 'drag-over'));
+    el.addEventListener('drop', async (e) => {
+      const id = e.dataTransfer && e.dataTransfer.getData('text/kopilka-id');
+      el.classList.remove('drop-target', 'drag-over');
+      if (!id) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const act = el.dataset.dropAction;
+      const val = el.dataset.dropValue || '';
+      try {
+        if (act === 'collection') {
+          await api('/api/items/' + id, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ collection: val }) });
+          toast('Перенесено в коллекцию: ' + val);
+          setTimeout(() => location.reload(), 300);
+        } else if (act === 'kanban') {
+          if (val === 'inbox') {
+            await api('/api/bulk', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [Number(id)], action: 'unarchive' }) });
+          } else if (val === 'favorites') {
+            await api('/api/bulk', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [Number(id)], action: 'favorite' }) });
+          } else if (val === 'archived') {
+            await api('/api/bulk', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [Number(id)], action: 'archive' }) });
+          }
+          toast('Статус обновлён');
+          setTimeout(() => location.reload(), 250);
+        } else {
+          await itemAction(Number(id), act);
+        }
+      } catch (err) { toast('Ошибка: ' + err.message); }
+    });
+  });
+
+  // Регистрация PWA Service Worker
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
 })();
 </script>
 """

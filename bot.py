@@ -55,6 +55,7 @@ from cloud_sync import (
     CLOUD_PROVIDERS,
     download_from_cloud_url,
     is_cloud_url,
+    pull_from_cloud_target,
     sync_all_items_to_target,
     sync_item_to_clouds,
 )
@@ -1839,6 +1840,18 @@ async def cmd_cloud(m: Message, command: CommandObject):
         await st.edit_text(f"✅ Синхронизация завершена. Выгружено материалов: <b>{total_ok}</b>.")
         return
 
+    if sub == "pull":
+        targets = db.list_cloud_targets(uid, enabled_only=True)
+        if not targets:
+            await m.answer("Нет подключённых облаков.")
+            return
+        st = await m.answer("☁ Проверяю папки Inbox в подключённых облаках...")
+        imported = 0
+        for t in targets:
+            imported += await pull_from_cloud_target(uid, t, db, cfg)
+        await st.edit_text(f"✅ Проверка завершена. Импортировано новых файлов: <b>{imported}</b>.")
+        return
+
     targets = db.list_cloud_targets(uid)
     kb = InlineKeyboardBuilder()
     if cfg.web_public_url and cfg.web_public_url.lower().startswith("https://"):
@@ -2266,6 +2279,15 @@ def purge_old_trash_sync() -> int:
     return len(old)
 
 
+async def poll_all_cloud_inboxes() -> None:
+    for uid in cfg.allowed_users:
+        for t in db.list_cloud_targets(uid, enabled_only=True, auto_only=True):
+            try:
+                await pull_from_cloud_target(uid, t, db, cfg)
+            except Exception as e:
+                log.debug("Cloud inbox poll error: %s", e)
+
+
 async def poll_all_rss_feeds() -> None:
     now = now_local()
     for feed in db.list_rss(enabled_only=True):
@@ -2326,6 +2348,13 @@ async def main() -> None:
         poll_all_rss_feeds,
         CronTrigger(hour="*/2", minute=5, timezone=cfg.tz),
         id="poll_all_rss_feeds",
+        replace_existing=True,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        poll_all_cloud_inboxes,
+        CronTrigger(minute="*/15", timezone=cfg.tz),
+        id="poll_all_cloud_inboxes",
         replace_existing=True,
         coalesce=True,
     )

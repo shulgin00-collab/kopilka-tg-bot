@@ -25,6 +25,7 @@ from ai_enrich import (
     ask_knowledge_base,
     auto_tag_item,
     compute_embedding,
+    cosine_similarity,
     ocr_with_gemini,
     semantic_search_items,
     summarize_item_text,
@@ -42,6 +43,7 @@ from cloud_sync import (
     CLOUD_PROVIDERS,
     download_from_cloud_url,
     ensure_cloud_folder,
+    pull_from_cloud_target,
     sync_all_items_to_target,
     sync_item_to_clouds,
 )
@@ -212,6 +214,57 @@ def _now_dates(cfg: Config) -> tuple[datetime, str, str]:
     return now, now.strftime("%Y-%m-%d"), (now - timedelta(days=7)).strftime("%Y-%m-%d")
 
 
+def _vault_cookie_token(cfg: Config, uid: int) -> str:
+    return hmac.new(cfg.bot_token.encode("utf-8"), f"vault:{uid}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
+def _is_vault_unlocked(request: web.Request, cfg: Config, uid: int) -> bool:
+    c = request.cookies.get("kopilka_vault") or request.headers.get("X-Kopilka-Vault") or ""
+    return bool(c and hmac.compare_digest(c, _vault_cookie_token(cfg, uid)))
+
+
+def _find_related_items(db: DB, uid: int, item: dict, limit: int = 5) -> list[dict]:
+    """Находит похожие материалы по ручным ссылкам [[#ID]], эмбеддингам и общим тегам/коллекции."""
+    pool = db.list_items(uid, status="active", limit=200, newest_first=True)
+    by_id = {it["id"]: it for it in pool}
+    manual_ids: list[int] = []
+    full_txt = " ".join(str(item.get(k) or "") for k in ("text", "note", "extracted_text"))
+    for m in re.findall(r"\[\[#(\d+)\]\]", full_txt):
+        iid = int(m)
+        if iid != item["id"] and iid in by_id and iid not in manual_ids:
+            manual_ids.append(iid)
+
+    my_vec: list[float] = []
+    if item.get("embedding"):
+        try:
+            my_vec = json.loads(item["embedding"])
+        except Exception:
+            my_vec = []
+    my_tags = set((item.get("tags") or "").split())
+
+    scored: list[tuple[float, dict]] = []
+    for cand in pool:
+        if cand["id"] == item["id"] or cand["id"] in manual_ids:
+            continue
+        score = 0.0
+        if my_vec and cand.get("embedding"):
+            try:
+                cv = json.loads(cand["embedding"])
+                score += cosine_similarity(my_vec, cv) * 2.0
+            except Exception:
+                pass
+        c_tags = set((cand.get("tags") or "").split())
+        if my_tags and c_tags:
+            score += 0.4 * len(my_tags & c_tags)
+        if item.get("collection") and item.get("collection") == cand.get("collection"):
+            score += 0.5
+        if score > 0.15:
+            scored.append((score, cand))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    res = [by_id[i] for i in manual_ids] + [c for _, c in scored]
+    return res[:limit]
+
+
 def _render_sidebar(
     dash: dict[str, Any],
     *,
@@ -228,10 +281,13 @@ def _render_sidebar(
     collections = dash.get("collections") or []
     on_home = active_page == "home"
 
-    def nav_link(href: str, icon_html: str, label: str, cnt: int | None, is_active: bool) -> str:
+    def nav_link(
+        href: str, icon_html: str, label: str, cnt: int | None, is_active: bool, drop_act: str = "", drop_val: str = ""
+    ) -> str:
         cnt_html = f"<span class='nav-cnt'>{cnt}</span>" if cnt is not None else ""
+        drop_attr = f" data-drop-action='{html.escape(drop_act)}' data-drop-value='{html.escape(drop_val)}'" if drop_act else ""
         return (
-            f"<a class='nav-item{' active' if is_active else ''}' href='{href}'>"
+            f"<a class='nav-item{' active' if is_active else ''}' href='{href}'{drop_attr}>"
             f"<span class='nav-left'>{icon_html}<span>{html.escape(label)}</span></span>{cnt_html}</a>"
         )
 
@@ -243,9 +299,10 @@ def _render_sidebar(
     main_links = "".join([
         nav_link(mk_url(status="active"), ICONS["all"], "Все материалы", c["active"], on_home and active_status == "active" and not active_cat and not active_extra and not active_collection),
         nav_link(mk_url(status="inbox"), ICONS["inbox"], "Входящие (Inbox)", c["inbox"], on_home and active_status == "inbox" and not active_cat and not active_extra),
-        nav_link(mk_url(status="favorites"), ICONS["star"], "Избранное", c["favorites"], on_home and active_status == "favorites"),
-        nav_link(mk_url(status="archived"), ICONS["archive"], "Архив / Прочитано", c["archived"], on_home and active_status == "archived"),
-        nav_link(mk_url(status="trash"), ICONS["trash"], "Корзина", c["trash"], on_home and active_status == "trash"),
+        nav_link(mk_url(status="favorites"), ICONS["star"], "Избранное", c["favorites"], on_home and active_status == "favorites", "favorite"),
+        nav_link(mk_url(status="archived"), ICONS["archive"], "Архив / Прочитано", c["archived"], on_home and active_status == "archived", "archive"),
+        nav_link(mk_url(status="vault"), ICONS["lock"], "Сейф (PIN)", c.get("vault", 0), on_home and active_status == "vault", "vault"),
+        nav_link(mk_url(status="trash"), ICONS["trash"], "Корзина", c["trash"], on_home and active_status == "trash", "trash"),
     ])
 
     smart_links = "".join([
@@ -257,7 +314,7 @@ def _render_sidebar(
     ])
 
     col_links = "".join([
-        nav_link(mk_url(collection=name), ICONS["folder"], name, cnt, on_home and active_collection == name)
+        nav_link(mk_url(collection=name), ICONS["folder"], name, cnt, on_home and active_collection == name, "collection", name)
         for name, cnt in collections[:15]
     ])
 
@@ -269,6 +326,7 @@ def _render_sidebar(
 
     tools_links = "".join([
         nav_link("/cloud", ICONS["cloud"], "Облака и синхронизация", None, active_page == "cloud"),
+        nav_link("/graph", ICONS["graph"], "Граф связей", None, active_page == "graph"),
         nav_link("/rules", ICONS["rules"], "Правила (Smart Rules)", None, active_page == "rules"),
         nav_link("/rss", ICONS["rss"], "RSS-подписки", None, active_page == "rss"),
         nav_link("/stats", ICONS["stats"], "Статистика и здоровье", None, active_page == "stats"),
@@ -279,7 +337,7 @@ def _render_sidebar(
         "<aside id='sidebar' class='sidebar'>"
         "<div class='sidebar-brand'>"
         "<span class='brand-icon'>📥</span>"
-        f"<div><div class='sidebar-title'>Копилка v1.0</div><div class='sidebar-sub'>{_fmt_size(c['total_size'])} в базе</div></div>"
+        f"<div><div class='sidebar-title'>Копилка v2.0</div><div class='sidebar-sub'>{_fmt_size(c['total_size'])} в базе</div></div>"
         "</div>"
         f"<div class='nav-group'><div class='nav-head'>Разделы</div>{main_links}</div>"
         + (f"<div class='nav-group'><div class='nav-head'>Коллекции</div>{col_links}</div>" if col_links else "")
@@ -378,21 +436,25 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         day_to = (request.query.get("day_to") or "").strip() or None
         semantic = request.query.get("semantic") == "1"
         status = (request.query.get("status") or "active").strip().lower()
-        if status not in ("active", "inbox", "favorites", "archived", "trash"):
+        if status not in ("active", "inbox", "favorites", "archived", "vault", "trash"):
             status = "active"
         extra = (request.query.get("extra") or "").strip().lower() or None
         sort = (request.query.get("sort") or "newest").strip().lower()
         if sort not in ("newest", "oldest", "size_desc", "name_asc"):
             sort = "newest"
         view = request.query.get("view") or "table"
-        if view not in ("table", "gallery"):
+        if view not in ("table", "gallery", "kanban", "calendar"):
             view = "table"
+        vault_locked = status == "vault" and not _is_vault_unlocked(request, cfg, uid)
         try:
             limit = max(PAGE_SIZE, min(500, int(request.query.get("limit") or PAGE_SIZE)))
         except ValueError:
             limit = PAGE_SIZE
 
-        if semantic and q:
+        if vault_locked:
+            items = []
+            total_count = 0
+        elif semantic and q:
             pool = db.list_items(
                 uid, category=cat, tag=tag, collection=collection, status=status, extra_filter=extra,
                 today_str=today_str, week_ago_str=week_ago_str, limit=300, newest_first=True,
@@ -441,6 +503,8 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         qs_export = urlencode({**{k: v for k, v in base_params.items() if k in ("q", "cat", "tag", "day_from", "day_to")}, "uid": uid, "sig": export_sig})
         qs_table = urlencode({**base_params, "view": "table"})
         qs_gallery = urlencode({**base_params, "view": "gallery"})
+        qs_kanban = urlencode({**base_params, "view": "kanban"})
+        qs_calendar = urlencode({**base_params, "view": "calendar"})
         qs_more = urlencode({**base_params, "view": view, "limit": limit + PAGE_SIZE})
 
         tag_links = "".join(
@@ -453,6 +517,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "inbox": "Входящие (Inbox)",
             "favorites": "Избранное",
             "archived": "Архив / Прочитано",
+            "vault": "Сейф (под PIN-кодом)",
             "trash": "Корзина",
         }
         heading_text = section_titles.get(status, "Копилка материалов")
@@ -494,7 +559,25 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             else ""
         )
 
-        if not items:
+        if vault_locked:
+            has_pin = db.has_vault_pin(uid)
+            pin_action = "unlock" if has_pin else "setup"
+            pin_title = "Введите PIN-код для доступа к Сейфу" if has_pin else "Задайте PIN-код для Сейфа (4-12 символов)"
+            pin_btn = "Разблокировать Сейф" if has_pin else "Создать PIN-код"
+            body_html = (
+                "<div class='empty-state' style='max-width:420px;margin:20px auto'>"
+                "<div class='empty-ico'>🔒</div>"
+                f"<h3>{pin_title}</h3>"
+                "<p>Материалы Сейфа скрыты из общего списка, поиска, дайджеста и ИИ-ответов.</p>"
+                f"<form id='vaultPinForm' class='filters' style='justify-content:center'>"
+                "<input id='vaultPinInput' type='password' minlength='4' maxlength='12' placeholder='PIN-код' required style='width:180px'>"
+                f"<button type='submit' class='btn-primary'>{pin_btn}</button></form>"
+                "<script>document.getElementById('vaultPinForm').addEventListener('submit',async e=>{"
+                "e.preventDefault();const pin=document.getElementById('vaultPinInput').value;"
+                f"try{{await kopilkaApi('/api/vault/{pin_action}',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{pin}})}});"
+                "location.reload();}catch(err){kopilkaToast('Ошибка: '+err.message);}});</script></div>"
+            )
+        elif not items:
             body_html = (
                 "<div class='empty-state'>"
                 "<div class='empty-ico'>📭</div>"
@@ -505,6 +588,49 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                 "<a class='btn' href='/'>Сбросить фильтры</a>"
                 "</div></div>"
             )
+        elif view == "kanban":
+            cols = [
+                ("inbox", "📥 Входящие", [i for i in items if not i.get("is_archived") and not i.get("is_favorite")]),
+                ("favorites", "⭐ Избранное", [i for i in items if i.get("is_favorite")]),
+                ("archived", "✅ Архив / Прочитано", [i for i in items if i.get("is_archived") and not i.get("is_favorite")]),
+            ]
+            col_blocks: list[str] = []
+            for ck, clbl, citems in cols:
+                c_cards = []
+                for it in citems[:60]:
+                    cat_title, emoji = CATEGORIES.get(it["category"], ("Прочее", "📦"))
+                    raw_t = it.get("name") or it.get("url") or (it.get("text") or "")[:60] or f"#{it['id']}"
+                    c_cards.append(
+                        f"<div class='card' draggable='true' data-item-row='{it['id']}'>"
+                        f"<div class='card-title'><a href='javascript:void(0)' onclick='openQuickLook({it['id']})'>{emoji} {_highlight(raw_t, q)}</a></div>"
+                        f"<div class='sub'>#{it['id']} · {html.escape(it['created_at'][:10])} · {html.escape(it.get('tags') or cat_title)}</div></div>"
+                    )
+                col_blocks.append(
+                    f"<div class='kanban-col' data-drop-action='kanban' data-drop-value='{ck}'>"
+                    f"<div class='kanban-head'><span>{clbl}</span><span class='nav-cnt'>{len(citems)}</span></div>"
+                    f"<div class='kanban-list'>{''.join(c_cards) or '<div class=\"sub\">Перетащите карточку сюда</div>'}</div></div>"
+                )
+            body_html = f"<div class='kanban-board'>{''.join(col_blocks)}</div>"
+        elif view == "calendar":
+            by_day: dict[str, list[dict]] = {}
+            for it in items:
+                by_day.setdefault(it["day"], []).append(it)
+            day_blocks: list[str] = []
+            for d_key in sorted(by_day.keys(), reverse=True):
+                d_cards = []
+                for it in by_day[d_key]:
+                    cat_title, emoji = CATEGORIES.get(it["category"], ("Прочее", "📦"))
+                    raw_t = it.get("name") or it.get("url") or (it.get("text") or "")[:70] or f"#{it['id']}"
+                    d_cards.append(
+                        f"<div class='card' draggable='true' data-item-row='{it['id']}'>"
+                        f"<div class='card-title'><a href='javascript:void(0)' onclick='openQuickLook({it['id']})'>{emoji} {_highlight(raw_t, q)}</a></div>"
+                        f"<div class='sub'>{html.escape(it['created_at'][11:16])} · #{it['id']} · {html.escape(it.get('tags') or cat_title)}</div></div>"
+                    )
+                day_blocks.append(
+                    f"<div class='cal-day'><div class='cal-date'>📅 {html.escape(d_key)} ({len(by_day[d_key])})</div>"
+                    f"<div class='gallery'>{''.join(d_cards)}</div></div>"
+                )
+            body_html = "".join(day_blocks)
         elif view == "gallery":
             cards: list[str] = []
             for it in items:
@@ -550,7 +676,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                 )
                 tags_sub = f"<div class='sub'>{_highlight(it['tags'], q)}</div>" if it.get("tags") else ""
                 cards.append(
-                    f"<div class='card' data-item-row='{it['id']}'>"
+                    f"<div class='card' draggable='true' data-item-row='{it['id']}'>"
                     f"<input type='checkbox' class='card-check item-chk' data-id='{it['id']}' aria-label='Выбрать #{it['id']}'>"
                     f"<div class='card-hover-bar'>{hover_btns}</div>"
                     f"{media_html}"
@@ -632,7 +758,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                         "</div>"
                     )
                 rows.append(
-                    f"<tr data-item-row='{it['id']}'><td style='width:28px'><input type='checkbox' class='item-chk' data-id='{it['id']}'></td>"
+                    f"<tr draggable='true' data-item-row='{it['id']}'><td style='width:28px'><input type='checkbox' class='item-chk' data-id='{it['id']}'></td>"
                     f"<td>{it['id']}</td>"
                     f"<td>{html.escape(it['created_at'][:16])}</td>"
                     f"<td>{emoji} {html.escape(cat_title)}</td>"
@@ -683,9 +809,19 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "<div class='modal-head'><h2>Добавить в Копилку</h2>"
             f"<button type='button' class='icon-btn' onclick='closeUploadModal()'>{ICONS['close']}</button></div>"
             "<form id='uploadForm' enctype='multipart/form-data'>"
-            "<div class='field'><label>Файлы (можно выбрать несколько, Drag & Drop или Ctrl+V скриншот)</label><input type='file' name='file' multiple></div>"
+            "<div class='field'><label>Файлы (до 2 ГБ с прогресс-баром и докачкой, Drag & Drop или Ctrl+V)</label><input type='file' name='file' multiple></div>"
+            "<div id='uploadProgress' class='upload-progress'><div id='uploadProgressLabel' class='sub' style='margin:0'>Загрузка...</div>"
+            "<div class='progress-track'><div id='uploadProgressFill' class='progress-fill'></div></div></div>"
             "<div class='field'><label>Ссылка (URL)</label><input type='url' name='url' placeholder='https://...'></div>"
-            "<div class='field'><label>Заметка или описание</label><textarea name='text' rows='3' placeholder='Текст заметки...'></textarea></div>"
+            "<div class='field'><label>Заметка или описание (поддерживается Markdown и чек-листы)</label>"
+            "<div class='md-toolbar'>"
+            "<button type='button' onclick=\"mdInsert('upNote','**','**')\"><b>B</b></button>"
+            "<button type='button' onclick=\"mdInsert('upNote','*','*')\"><i>I</i></button>"
+            "<button type='button' onclick=\"mdInsert('upNote','## ','')\">H2</button>"
+            "<button type='button' onclick=\"mdInsert('upNote','`','`')\">Код</button>"
+            "<button type='button' onclick=\"mdInsert('upNote','- ','')\">Список</button>"
+            "<button type='button' onclick=\"mdInsert('upNote','- [ ] ','')\">Чек-лист</button></div>"
+            "<textarea id='upNote' name='text' rows='3' placeholder='Текст заметки...'></textarea></div>"
             "<div class='field'><label>Коллекция / проект</label><input type='text' name='collection' placeholder='Например: Работа'></div>"
             "<div class='field'><label>Теги (необязательно)</label><input type='text' name='tags' placeholder='#работа #важно'></div>"
             "<div class='actions-row'><button type='submit' class='btn-primary'>Сохранить</button>"
@@ -709,6 +845,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "<div id='bulkBar' class='bulk-bar'>"
             "<span>Выбрано: <b id='bulkCount'>0</b></span>"
             "<button type='button' class='btn btn-primary' onclick='openAskModal()'>✨ Спросить ИИ</button>"
+            "<button type='button' class='btn' onclick=\"runBulk('bundle')\">🔗 Поделиться подборкой</button>"
             "<button type='button' class='btn' onclick=\"runBulk('zip')\">ZIP</button>"
             "<button type='button' class='btn' onclick=\"runBulk('favorite')\">★ Избранное</button>"
             "<button type='button' class='btn' onclick=\"runBulk('archive')\">✓ Архив</button>"
@@ -726,6 +863,8 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             f"<!doctype html><html lang='ru' data-theme='{html.escape(theme)}'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>Копилка материалов</title>"
+            "<link rel='manifest' href='/manifest.webmanifest'>"
+            "<meta name='theme-color' content='#0067c0'>"
             "<script src='https://telegram.org/js/telegram-web-app.js'></script>"
             f"{THEME_HEAD_SCRIPT}<style>{CSS}</style></head><body>"
             f"<div class='app-shell'>{sidebar_html}<main class='main-area'>"
@@ -741,6 +880,8 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "<div class='segmented' role='tablist' aria-label='Вид списка'>"
             f"<a href='/?{qs_table}' class='{'active' if view == 'table' else ''}'>{ICONS['table']} Таблица</a>"
             f"<a href='/?{qs_gallery}' class='{'active' if view == 'gallery' else ''}'>{ICONS['grid']} Галерея</a>"
+            f"<a href='/?{qs_kanban}' class='{'active' if view == 'kanban' else ''}' title='Канбан-доска'>{ICONS['kanban']} Канбан</a>"
+            f"<a href='/?{qs_calendar}' class='{'active' if view == 'calendar' else ''}' title='Календарь'>{ICONS['calendar']} Календарь</a>"
             "</div>"
             f"<button type='button' class='btn' title='Скачать все файлы одним ZIP-архивом' onclick='downloadSmart(\"/export.zip?{qs_export}\",\"Kopilka_export.zip\")'>{ICONS['zip']} Скачать всё (ZIP)</button>"
             f"{theme_selector_html(theme)}"
@@ -772,6 +913,25 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "<aside id='splitPane' class='split-pane'><div class='sub'>Выберите материал в списке (или клавишами J / K), чтобы открыть предпросмотр здесь.</div></aside>"
             "</div>"
             "</main></div>"
+            "<footer class='status-bar'>"
+            f"<span>Всего: <b>{dash['counts']['active']}</b> · Объём: <b>{_fmt_size(dash['counts']['total_size'])}</b> · Лимит файла: <b>{cfg.max_upload_mb} МБ</b></span>"
+            "<div class='st-right'>"
+            "<span>Акцент:</span>"
+            "<button type='button' class='accent-dot' style='background:#0067c0' title='Синий Windows' onclick=\"setAccent('blue')\"></button>"
+            "<button type='button' class='accent-dot' style='background:#0f766e' title='Изумруд' onclick=\"setAccent('emerald')\"></button>"
+            "<button type='button' class='accent-dot' style='background:#475569' title='Графит' onclick=\"setAccent('slate')\"></button>"
+            "<button type='button' class='accent-dot' style='background:#6d28d9' title='Фиолетовый' onclick=\"setAccent('violet')\"></button>"
+            "<button type='button' class='accent-dot' style='background:#b45309' title='Янтарь' onclick=\"setAccent('amber')\"></button>"
+            "<select aria-label='Масштаб шрифта' onchange='setScale(this.value)' style='padding:2px 5px;font-size:11.5px'>"
+            "<option value='normal'>100%</option><option value='compact'>90%</option><option value='large'>115%</option></select>"
+            "</div></footer>"
+            "<nav class='bottom-tabs' aria-label='Мобильная навигация'>"
+            f"<a href='/' class='{'active' if status == 'active' else ''}'>{ICONS['all']}<span>Все</span></a>"
+            f"<a href='/?status=inbox' class='{'active' if status == 'inbox' else ''}'>{ICONS['inbox']}<span>Inbox</span></a>"
+            f"<button type='button' onclick='openUploadModal()'>{ICONS['plus']}<span>Добавить</span></button>"
+            f"<button type='button' onclick='openCmdPalette()'>{ICONS['search']}<span>Поиск</span></button>"
+            f"<a href='/cloud'>{ICONS['cloud']}<span>Облака</span></a>"
+            "</nav>"
             f"{modals_html}"
             f"<script>window.KOPILKA_STATE={{categories:{cat_json},token:{json.dumps(effective_web_token(cfg))}}};</script>"
             f"{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
@@ -809,6 +969,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"pin\")'>{'📌 Открепить' if is_pin else '📌 Закрепить'}</button>")
         actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"favorite\",this)'>{'★ В избранном' if is_fav else '☆ В избранное'}</button>")
         actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"archive\")'>{'Вернуть в Inbox' if is_arch else '✓ В архив'}</button>")
+        actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"vault\")'>{ICONS['lock']} {'Убрать из Сейфа' if it.get('is_vault') else 'В Сейф'}</button>")
         actions.append(f"<button type='button' class='btn' onclick='shareItem({it['id']})'>{ICONS['share']} Поделиться</button>")
         actions.append(f"<button type='button' class='btn' onclick='itemAction({it['id']},\"autotag\")'>{ICONS['spark']} ИИ-теги</button>")
         if is_trash:
@@ -877,11 +1038,21 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
                 "<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap'>"
                 "<h3 class='sec-title' style='margin:0'>Содержимое / извлечённый текст</h3>"
                 "<div class='actions-row'>"
+                f"<button type='button' class='btn' onclick='speakText(\"rawText\")'>{ICONS['audio']} Прослушать</button>"
                 "<button type='button' class='btn' onclick='toggleReaderMode()'>Режим чтения</button>"
                 f"<button type='button' class='btn' onclick='copyText(document.getElementById(\"rawText\").textContent,\"Текст скопирован\")'>{ICONS['copy']} Копировать</button>"
                 "</div></div>"
                 f"<pre id='rawText' class='content'>{html.escape(text_content)}</pre></div>"
             )
+
+        related = _find_related_items(db, uid, it, limit=5) if not it.get("is_vault") else []
+        related_block = ""
+        if related:
+            rel_links = "".join(
+                f"<a class='tag-pill' href='/item/{r['id']}'>{CATEGORIES.get(r['category'], ('', '📦'))[1]} #{r['id']} {html.escape((r.get('name') or r.get('url') or 'запись')[:55])}</a>"
+                for r in related
+            )
+            related_block = f"<div class='surface'><h3 class='sec-title' style='margin-top:0'>Похожие и связанные материалы</h3><div class='tags-bar'>{rel_links}</div></div>"
 
         tok_json = json.dumps(effective_web_token(cfg))
         heading_title = it.get("name") or it.get("url") or f"Материал #{it['id']}"
@@ -895,7 +1066,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             f"<div class='brand'><span class='brand-icon'>{emoji}</span><h1>{html.escape(heading_title)}</h1></div>"
             f"<div class='topbar-actions'>{theme_selector_html(theme)}</div></header>"
             f"<div class='surface'><div class='actions-row'>{''.join(actions)}</div>{sum_block}{note_block}</div>"
-            f"{meta_table}{preview}{hl_section}{content_block}"
+            f"{meta_table}{preview}{hl_section}{content_block}{related_block}"
             "<div id='lightbox' class='lightbox' onclick='if(event.target===this)closeLightbox()'>"
             "<div class='lightbox-bar'><button type='button' class='btn' onclick='closeLightbox()'>Закрыть</button></div>"
             "<img id='lightboxImg' src='' alt=''></div>"
@@ -1376,6 +1547,8 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             return web.json_response({"ok": True, "is_pinned": db.toggle_pin(uid, item_id)}, headers=_cors_headers(request))
         if act == "archive":
             return web.json_response({"ok": True, "is_archived": db.toggle_archive(uid, item_id)}, headers=_cors_headers(request))
+        if act == "vault":
+            return web.json_response({"ok": True, "is_vault": db.toggle_vault(uid, item_id)}, headers=_cors_headers(request))
         if act == "trash":
             db.soft_delete_item(uid, item_id, now.strftime("%Y-%m-%d %H:%M:%S"))
             return web.json_response({"ok": True}, headers=_cors_headers(request))
@@ -1755,6 +1928,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             f"<td><div class='row-actions'>"
             f"<button type='button' class='row-act' onclick='testTarget({t['id']})'>Папка/Тест</button>"
             f"<button type='button' class='row-act' onclick='syncAllTarget({t['id']})'>Синхр. всё</button>"
+            f"<button type='button' class='row-act' onclick='pullTarget({t['id']})'>Забрать Inbox</button>"
             f"<button type='button' class='row-act' onclick='delTarget({t['id']})'>Удалить</button>"
             "</div></td></tr>"
             for t in targets
@@ -1811,6 +1985,7 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
             "kopilkaToast(r.folder_msg||'Подключено');setTimeout(()=>location.reload(),700);}catch(err){kopilkaToast('Ошибка: '+err.message);}});"
             "async function testTarget(id){try{const r=await kopilkaApi('/api/cloud/targets/'+id+'/test',{method:'POST'});kopilkaToast((r.ok?'OK: ':'Ошибка: ')+r.message);setTimeout(()=>location.reload(),700);}catch(err){kopilkaToast(err.message);}}"
             "async function syncAllTarget(id){kopilkaToast('Синхронизация запущена...');try{const r=await kopilkaApi('/api/cloud/targets/'+id+'/sync-all',{method:'POST'});kopilkaToast('Отправлено: '+r.synced+' из '+r.total);setTimeout(()=>location.reload(),700);}catch(err){kopilkaToast(err.message);}}"
+            "async function pullTarget(id){kopilkaToast('Проверяю папку Inbox в облаке...');try{const r=await kopilkaApi('/api/cloud/targets/'+id+'/pull',{method:'POST'});kopilkaToast('Импортировано новых файлов: '+r.imported);setTimeout(()=>location.reload(),700);}catch(err){kopilkaToast(err.message);}}"
             "async function delTarget(id){if(!(await kopilkaConfirm('Отключить это облако?')))return;await kopilkaApi('/api/cloud/targets/'+id,{method:'DELETE'});location.reload();}"
             "</script></body></html>"
         )
@@ -1921,6 +2096,292 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
         db.delete_cloud_target(uid, int(request.match_info["id"]))
         return web.json_response({"ok": True}, headers=_cors_headers(request))
 
+    async def api_cloud_target_pull(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        target = db.get_cloud_target(uid, int(request.match_info["id"]))
+        if not target:
+            return web.json_response({"error": "Not found"}, status=404, headers=_cors_headers(request))
+        imported = await pull_from_cloud_target(uid, target, db, cfg)
+        return web.json_response({"ok": True, "imported": imported}, headers=_cors_headers(request))
+
+    # --- PWA (Manifest, Service Worker, Web Share Target) ---
+    async def pwa_manifest(request: web.Request) -> web.Response:
+        manifest = {
+            "name": "Копилка материалов",
+            "short_name": "Копилка",
+            "start_url": "/",
+            "display": "standalone",
+            "background_color": "#f3f3f3",
+            "theme_color": "#0067c0",
+            "share_target": {
+                "action": "/share-target",
+                "method": "POST",
+                "enctype": "multipart/form-data",
+                "params": {"title": "title", "text": "text", "url": "url", "files": [{"name": "file", "accept": ["*/*"]}]},
+            },
+        }
+        return web.json_response(manifest, content_type="application/manifest+json")
+
+    async def pwa_sw(request: web.Request) -> web.Response:
+        sw_js = (
+            "const C='kopilka-v2';self.addEventListener('install',e=>{self.skipWaiting();});"
+            "self.addEventListener('activate',e=>{e.waitUntil(clients.claim());});"
+            "self.addEventListener('fetch',e=>{if(e.request.method!=='GET')return;"
+            "e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));});"
+        )
+        return web.Response(text=sw_js, content_type="application/javascript")
+
+    async def pwa_share_target(request: web.Request) -> web.Response:
+        resp = await api_upload(request)
+        if resp.status < 400:
+            raise web.HTTPFound("/")
+        return resp
+
+    # --- Чанковая загрузка с докачкой (Resumable Chunked Upload до 2 ГБ) ---
+    chunk_sessions: dict[str, dict[str, Any]] = {}
+
+    async def api_upload_init(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        b = await request.json()
+        fname = safe_name(b.get("filename") or "file.bin")
+        size = int(b.get("size") or 0)
+        if size > cfg.max_upload_mb * MB:
+            return web.json_response({"error": f"Превышен лимит {cfg.max_upload_mb} МБ"}, status=413, headers=_cors_headers(request))
+        up_id = secrets.token_hex(12)
+        tmp_dir = cfg.storage_dir / ".tmp" / "chunks"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = tmp_dir / f"{up_id}.part"
+        tmp_path.write_bytes(b"")
+        chunk_sessions[up_id] = {"uid": uid, "filename": fname, "mime": b.get("mime") or "", "size": size, "path": tmp_path, "written": 0}
+        return web.json_response({"ok": True, "upload_id": up_id}, headers=_cors_headers(request))
+
+    async def api_upload_chunk(request: web.Request) -> web.Response:
+        ok, _, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        up_id = (request.query.get("upload_id") or "").strip()
+        sess = chunk_sessions.get(up_id)
+        if not sess:
+            return web.json_response({"error": "Сессия загрузки не найдена"}, status=404, headers=_cors_headers(request))
+        data = await request.read()
+        if sess["written"] + len(data) > cfg.max_upload_mb * MB:
+            return web.json_response({"error": f"Превышен лимит {cfg.max_upload_mb} МБ"}, status=413, headers=_cors_headers(request))
+        offset = int(request.query.get("offset") or sess["written"])
+        def _write_at():
+            with open(sess["path"], "r+b") as fp:
+                fp.seek(offset)
+                fp.write(data)
+        await asyncio.to_thread(_write_at)
+        sess["written"] = max(sess["written"], offset + len(data))
+        return web.json_response({"ok": True, "written": sess["written"]}, headers=_cors_headers(request))
+
+    async def api_upload_finish(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        b = await request.json()
+        up_id = (b.get("upload_id") or "").strip()
+        sess = chunk_sessions.pop(up_id, None)
+        if not sess or not sess["path"].exists():
+            return web.json_response({"error": "Сессия загрузки не найдена"}, status=404, headers=_cors_headers(request))
+        now, today_str, _ = _now_dates(cfg)
+        clean_name = sess["filename"]
+        cat = categorize(clean_name, sess["mime"] or mimetypes.guess_type(clean_name)[0])
+        dest_dir = cfg.storage_dir / str(uid) / today_str / cat
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / clean_name
+        i = 1
+        while dest.exists():
+            dest = dest_dir / f"{Path(clean_name).stem}_{i}{Path(clean_name).suffix}"
+            i += 1
+        shutil.move(str(sess["path"]), str(dest))
+        fsize = dest.stat().st_size
+        extracted = await asyncio.to_thread(extract_file_text, dest) if fsize <= 80 * MB else None
+        summary = await summarize_item_text(extracted, cfg) if extracted else None
+        tags = normalize_tags(b.get("tags") or "")
+        fields = db.apply_rules_to_fields(
+            uid,
+            {
+                "user_id": uid,
+                "kind": "file",
+                "category": cat,
+                "name": clean_name,
+                "path": str(dest),
+                "text": (b.get("text") or "").strip() or None,
+                "size": fsize,
+                "tags": tags,
+                "collection": (b.get("collection") or "").strip() or None,
+                "source": "Веб-витрина (чанки)",
+                "extracted_text": extracted,
+                "summary": summary,
+                "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "day": today_str,
+            },
+        )
+        iid = db.add_item(**fields)
+        if (new_it := db.get_item(uid, iid)):
+            _spawn_web_bg(sync_item_to_clouds(uid, new_it, db, cfg))
+        return web.json_response({"ok": True, "id": iid, "size": fsize}, headers=_cors_headers(request))
+
+    # --- Сейф под PIN-кодом ---
+    async def api_vault_setup(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        if db.has_vault_pin(uid):
+            return web.json_response({"error": "PIN уже задан"}, status=400, headers=_cors_headers(request))
+        pin = str((await request.json()).get("pin") or "").strip()
+        if len(pin) < 4:
+            return web.json_response({"error": "PIN должен быть от 4 символов"}, status=400, headers=_cors_headers(request))
+        db.set_vault_pin(uid, pin)
+        resp = web.json_response({"ok": True}, headers=_cors_headers(request))
+        resp.set_cookie("kopilka_vault", _vault_cookie_token(cfg, uid), httponly=True, samesite="Lax", max_age=3600)
+        return resp
+
+    async def api_vault_unlock(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        pin = str((await request.json()).get("pin") or "").strip()
+        if not db.verify_vault_pin(uid, pin):
+            return web.json_response({"error": "Неверный PIN-код"}, status=403, headers=_cors_headers(request))
+        resp = web.json_response({"ok": True}, headers=_cors_headers(request))
+        resp.set_cookie("kopilka_vault", _vault_cookie_token(cfg, uid), httponly=True, samesite="Lax", max_age=3600)
+        return resp
+
+    async def api_vault_lock(request: web.Request) -> web.Response:
+        resp = web.json_response({"ok": True}, headers=_cors_headers(request))
+        resp.del_cookie("kopilka_vault")
+        return resp
+
+    # --- Шаринг подборки (несколько файлов одной ссылкой) ---
+    async def api_share_bundle(request: web.Request) -> web.Response:
+        ok, tg_uid, _ = _check_auth(request, cfg)
+        if not ok:
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_cors_headers(request))
+        uid = _resolve_uid(request, cfg, tg_uid)
+        b = await request.json()
+        ids = [int(x) for x in (b.get("ids") or []) if str(x).isdigit()]
+        if not ids:
+            return web.json_response({"error": "Выберите материалы"}, status=400, headers=_cors_headers(request))
+        now, _, _ = _now_dates(cfg)
+        hours = int(b.get("hours") or 168)
+        exp = (now + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S") if hours > 0 else None
+        tok = secrets.token_urlsafe(12)
+        db.create_share_bundle(tok, uid, b.get("title") or "Подборка Копилки", ids, now.strftime("%Y-%m-%d %H:%M:%S"), exp)
+        return web.json_response({"ok": True, "token": tok, "url": f"/bundle/{tok}"}, headers=_cors_headers(request))
+
+    async def bundle_page(request: web.Request) -> web.Response:
+        tok = request.match_info["token"]
+        b = db.get_share_bundle(tok)
+        if not b:
+            raise web.HTTPNotFound(text="Подборка не найдена")
+        if b.get("expires_at") and datetime.now(cfg.tz).strftime("%Y-%m-%d %H:%M:%S") > b["expires_at"]:
+            raise web.HTTPGone(text="Срок действия ссылки истёк")
+        items = [it for iid in b["item_ids"] if (it := db.get_item(b["user_id"], iid)) and not it.get("is_vault")]
+        rows = []
+        for it in items:
+            fsig = build_signed_file_token(cfg.bot_token, it["id"])
+            link = (
+                f"<a href='/file/{it['id']}?dl=1&sig={fsig}'>⬇ Скачать</a>"
+                if it.get("path") and Path(it["path"]).exists()
+                else (f"<a href='{html.escape(it['url'], quote=True)}' target='_blank'>Открыть</a>" if it.get("url") else "-")
+            )
+            rows.append(
+                f"<tr><td>{it['id']}</td><td><b>{html.escape(it.get('name') or it.get('url') or 'Заметка')}</b></td>"
+                f"<td>{_fmt_size(it.get('size')) if it['kind'] == 'file' else '-'}</td><td>{link}</td></tr>"
+            )
+        exp_sig = build_signed_export_token(cfg.bot_token, b["user_id"])
+        ids_csv = ",".join(str(i["id"]) for i in items)
+        zip_href = f"/export.zip?uid={b['user_id']}&sig={exp_sig}&ids={ids_csv}"
+        page = (
+            "<!doctype html><html lang='ru' data-theme='win11'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{html.escape(b['title'])} - Копилка</title><style>{CSS}</style></head><body><div class='wrap'>"
+            "<header class='topbar'>"
+            f"<div class='brand'><span class='brand-icon'>📦</span><h1>{html.escape(b['title'])} ({len(items)})</h1></div>"
+            f"<div class='topbar-actions'><a class='btn btn-primary' href='{zip_href}'>⬇ Скачать всё (ZIP)</a></div></header>"
+            "<div class='table-card'><table class='strict'><thead><tr><th>ID</th><th>Материал</th><th>Размер</th><th>Ссылка</th></tr></thead>"
+            f"<tbody>{''.join(rows) or '<tr><td colspan=4>Пусто</td></tr>'}</tbody></table></div></div></body></html>"
+        )
+        return web.Response(text=page, content_type="text/html")
+
+    # --- Визуальный граф связей (/graph) ---
+    async def graph_page(request: web.Request) -> web.Response:
+        import math
+        theme, set_theme_cookie = _resolve_theme(request)
+        ok, tg_uid, set_cookie = _check_auth(request, cfg)
+        if not ok:
+            raise web.HTTPUnauthorized(text="Доступ закрыт")
+        uid = _resolve_uid(request, cfg, tg_uid)
+        _, today_str, week_ago_str = _now_dates(cfg)
+        dash = db.get_dashboard_stats(uid, today_str=today_str, week_ago_str=week_ago_str)
+        items = db.list_items(uid, status="active", limit=60, newest_first=True)
+        sidebar_html = _render_sidebar(dash, active_page="graph")
+
+        n = max(1, len(items))
+        cx, cy, rad = 450, 260, 200
+        pos: dict[int, tuple[float, float]] = {}
+        for idx, it in enumerate(items):
+            ang = 2 * math.pi * idx / n
+            pos[it["id"]] = (cx + rad * math.cos(ang), cy + rad * math.sin(ang))
+
+        edges_svg: list[str] = []
+        seen_e: set[tuple[int, int]] = set()
+        for i, a in enumerate(items):
+            atags = set((a.get("tags") or "").split())
+            for b in items[i + 1 :]:
+                linked = False
+                if a.get("collection") and a.get("collection") == b.get("collection"):
+                    linked = True
+                elif atags and (atags & set((b.get("tags") or "").split())):
+                    linked = True
+                elif f"[[#{b['id']}]]" in (a.get("text") or "") + (a.get("note") or ""):
+                    linked = True
+                if linked:
+                    pair = (min(a["id"], b["id"]), max(a["id"], b["id"]))
+                    if pair not in seen_e:
+                        seen_e.add(pair)
+                        x1, y1 = pos[a["id"]]
+                        x2, y2 = pos[b["id"]]
+                        edges_svg.append(f"<line x1='{x1:.1f}' y1='{y1:.1f}' x2='{x2:.1f}' y2='{y2:.1f}' stroke='var(--border-strong)' stroke-width='1.2'/>")
+
+        nodes_svg: list[str] = []
+        for it in items:
+            x, y = pos[it["id"]]
+            lbl = html.escape((it.get("name") or it.get("url") or f"#{it['id']}")[:22])
+            nodes_svg.append(
+                f"<a href='/item/{it['id']}'><circle cx='{x:.1f}' cy='{y:.1f}' r='7' fill='var(--accent)'/>"
+                f"<text x='{x + 10:.1f}' y='{y + 4:.1f}' font-size='11' fill='var(--text)'>#{it['id']} {lbl}</text></a>"
+            )
+
+        tok_json = json.dumps(effective_web_token(cfg))
+        page = (
+            f"<!doctype html><html lang='ru' data-theme='{html.escape(theme)}'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Граф связей - Копилка</title>"
+            f"{THEME_HEAD_SCRIPT}<style>{CSS}</style></head><body>"
+            f"<div class='app-shell'>{sidebar_html}<main class='main-area'>"
+            "<header class='topbar'>"
+            f"<div class='brand'><button type='button' id='menuToggleBtn' class='btn menu-btn'>{ICONS['menu']}</button>"
+            f"<h1>Граф связей материалов ({len(items)} узлов, {len(edges_svg)} связей)</h1></div>"
+            f"<div class='topbar-actions'><a class='btn' href='/'>{ICONS['back']} К материалам</a>{theme_selector_html(theme)}</div></header>"
+            "<div class='surface'>"
+            f"<svg class='graph-canvas' viewBox='0 0 900 520'>{''.join(edges_svg)}{''.join(nodes_svg)}</svg>"
+            "</div></main></div>"
+            f"<script>window.KOPILKA_STATE={{token:{tok_json}}};</script>{THEME_BIND_SCRIPT}{APP_CLIENT_JS}</body></html>"
+        )
+        return _apply_cookies(web.Response(text=page, content_type="text/html"), set_cookie, theme, set_theme_cookie, req=request)
+
     async def api_ask(request: web.Request) -> web.Response:
         ok, tg_uid, _ = _check_auth(request, cfg)
         if not ok:
@@ -1955,9 +2416,14 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
     app.router.add_get("/", index)
     app.router.add_get("/item/{id:\\d+}", item_detail)
     app.router.add_get("/share/{token}", share_page)
+    app.router.add_get("/bundle/{token}", bundle_page)
+    app.router.add_get("/manifest.webmanifest", pwa_manifest)
+    app.router.add_get("/sw.js", pwa_sw)
+    app.router.add_post("/share-target", pwa_share_target)
     app.router.add_get("/rules", rules_page)
     app.router.add_get("/rss", rss_page)
     app.router.add_get("/cloud", cloud_page)
+    app.router.add_get("/graph", graph_page)
     app.router.add_get("/stats", stats_page)
     app.router.add_get("/file/{id:\\d+}", serve_file)
     app.router.add_get("/export.zip", export_zip)
@@ -1980,10 +2446,18 @@ def create_web_app(cfg: Config, db: DB) -> web.Application:
     app.router.add_post("/api/bulk", api_bulk)
     app.router.add_post("/api/trash/empty", api_trash_empty)
     app.router.add_post("/api/upload", api_upload)
+    app.router.add_post("/api/upload/init", api_upload_init)
+    app.router.add_post("/api/upload/chunk", api_upload_chunk)
+    app.router.add_post("/api/upload/finish", api_upload_finish)
+    app.router.add_post("/api/vault/setup", api_vault_setup)
+    app.router.add_post("/api/vault/unlock", api_vault_unlock)
+    app.router.add_post("/api/vault/lock", api_vault_lock)
+    app.router.add_post("/api/share-bundle", api_share_bundle)
     app.router.add_post("/api/cloud/import", api_cloud_import)
     app.router.add_post("/api/cloud/targets", api_cloud_target_add)
     app.router.add_post("/api/cloud/targets/{id:\\d+}/test", api_cloud_target_test)
     app.router.add_post("/api/cloud/targets/{id:\\d+}/sync-all", api_cloud_target_sync_all)
+    app.router.add_post("/api/cloud/targets/{id:\\d+}/pull", api_cloud_target_pull)
     app.router.add_delete("/api/cloud/targets/{id:\\d+}", api_cloud_target_del)
     app.router.add_post("/api/ask", api_ask)
     app.router.add_get("/api/stats", api_stats)

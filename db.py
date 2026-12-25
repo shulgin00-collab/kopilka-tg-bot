@@ -1,7 +1,10 @@
 """Хранилище метаданных (SQLite + полнотекстовый индекс FTS5 + напоминания)."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import secrets
 import sqlite3
 import threading
 from collections import Counter
@@ -70,6 +73,7 @@ CREATE TABLE IF NOT EXISTS items (
     is_favorite     INTEGER NOT NULL DEFAULT 0,-- 1 = Избранное
     is_archived     INTEGER NOT NULL DEFAULT 0,-- 1 = Прочитано / Архив
     is_pinned       INTEGER NOT NULL DEFAULT 0,-- 1 = Закреплено сверху
+    is_vault        INTEGER NOT NULL DEFAULT 0,-- 1 = Скрыто в Сейфе под PIN
     collection      TEXT,                      -- пользовательская коллекция / проект
     note            TEXT,                      -- личные заметки к материалу
     og_image        TEXT,                      -- URL обложки OpenGraph
@@ -87,7 +91,8 @@ CREATE TABLE IF NOT EXISTS users (
     user_id         INTEGER PRIMARY KEY,
     email           TEXT,
     digest_time     TEXT,
-    last_digest_id  INTEGER DEFAULT 0
+    last_digest_id  INTEGER DEFAULT 0,
+    vault_pin_hash  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS reminders (
@@ -129,6 +134,15 @@ CREATE TABLE IF NOT EXISTS shares (
     item_id     INTEGER NOT NULL,
     expires_at  TEXT,
     created_at  TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS share_bundles (
+    token         TEXT PRIMARY KEY,
+    user_id       INTEGER NOT NULL,
+    title         TEXT    NOT NULL,
+    item_ids_json TEXT    NOT NULL,
+    expires_at    TEXT,
+    created_at    TEXT    NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS rss_feeds (
@@ -221,6 +235,7 @@ MIGRATION_COLUMNS: dict[str, str] = {
     "is_favorite": "INTEGER NOT NULL DEFAULT 0",
     "is_archived": "INTEGER NOT NULL DEFAULT 0",
     "is_pinned": "INTEGER NOT NULL DEFAULT 0",
+    "is_vault": "INTEGER NOT NULL DEFAULT 0",
     "collection": "TEXT",
     "note": "TEXT",
     "og_image": "TEXT",
@@ -256,6 +271,9 @@ class DB:
             for col_name, col_type in MIGRATION_COLUMNS.items():
                 if col_name not in cols:
                     self._conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_type}")
+            ucols = {r["name"] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "vault_pin_hash" not in ucols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN vault_pin_hash TEXT")
             self._conn.execute("CREATE INDEX IF NOT EXISTS ix_items_user_fuid ON items(user_id, file_unique_id)")
             self._conn.execute("CREATE INDEX IF NOT EXISTS ix_items_user_active ON items(user_id, deleted_at, is_pinned, id)")
             self._conn.executescript(FTS_SCHEMA)
@@ -358,6 +376,56 @@ class DB:
         new_val = (1 if value else 0) if value is not None else (0 if it.get("is_pinned") else 1)
         self._write("UPDATE items SET is_pinned=? WHERE user_id=? AND id=?", (new_val, user_id, item_id))
         return new_val
+
+    def toggle_vault(self, user_id: int, item_id: int, value: bool | None = None) -> int | None:
+        it = self.get_item(user_id, item_id)
+        if not it:
+            return None
+        new_val = (1 if value else 0) if value is not None else (0 if it.get("is_vault") else 1)
+        self._write("UPDATE items SET is_vault=? WHERE user_id=? AND id=?", (new_val, user_id, item_id))
+        return new_val
+
+    # --- Сейф под PIN-кодом ----------------------------------------------
+    def set_vault_pin(self, user_id: int, pin: str) -> None:
+        salt = secrets.token_hex(12)
+        dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("ascii"), 120_000).hex()
+        self._write("INSERT OR IGNORE INTO users (user_id, digest_time) VALUES (?, '21:00')", (user_id,))
+        self._write("UPDATE users SET vault_pin_hash=? WHERE user_id=?", (f"{salt}${dk}", user_id))
+
+    def has_vault_pin(self, user_id: int) -> bool:
+        rows = self._rows("SELECT vault_pin_hash FROM users WHERE user_id=?", (user_id,))
+        return bool(rows and rows[0].get("vault_pin_hash"))
+
+    def verify_vault_pin(self, user_id: int, pin: str) -> bool:
+        rows = self._rows("SELECT vault_pin_hash FROM users WHERE user_id=?", (user_id,))
+        raw = rows[0].get("vault_pin_hash") if rows else None
+        if not raw or "$" not in raw:
+            return False
+        salt, expected = raw.split("$", 1)
+        dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("ascii"), 120_000).hex()
+        return secrets.compare_digest(dk, expected)
+
+    # --- шаринг подборки (несколько файлов одной ссылкой) ----------------
+    def create_share_bundle(
+        self, token: str, user_id: int, title: str, item_ids: list[int], created_at: str, expires_at: str | None = None
+    ) -> str:
+        self._write(
+            "INSERT OR REPLACE INTO share_bundles (token, user_id, title, item_ids_json, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (token, user_id, (title or "Подборка Копилки")[:140], json.dumps([int(x) for x in item_ids]), expires_at, created_at),
+        )
+        return token
+
+    def get_share_bundle(self, token: str) -> dict | None:
+        rows = self._rows("SELECT * FROM share_bundles WHERE token=?", (token,))
+        if not rows:
+            return None
+        row = rows[0]
+        try:
+            row["item_ids"] = [int(x) for x in json.loads(row["item_ids_json"])]
+        except Exception:
+            row["item_ids"] = []
+        return row
 
     def list_collections(self, user_id: int) -> list[tuple[str, int]]:
         rows = self._rows(
@@ -617,16 +685,18 @@ class DB:
         params: list[Any] = [user_id]
         if status == "trash":
             where.append("deleted_at IS NOT NULL")
+        elif status == "vault":
+            where.append("deleted_at IS NULL AND is_vault=1")
         elif status == "favorites":
-            where.append("deleted_at IS NULL AND is_favorite=1")
+            where.append("deleted_at IS NULL AND is_vault=0 AND is_favorite=1")
         elif status == "archived":
-            where.append("deleted_at IS NULL AND is_archived=1")
+            where.append("deleted_at IS NULL AND is_vault=0 AND is_archived=1")
         elif status == "inbox":
-            where.append("deleted_at IS NULL AND is_archived=0")
+            where.append("deleted_at IS NULL AND is_vault=0 AND is_archived=0")
         elif status == "all":
-            pass
+            where.append("is_vault=0")
         else:
-            where.append("deleted_at IS NULL")
+            where.append("deleted_at IS NULL AND is_vault=0")
 
         if collection:
             where.append("collection=?")
@@ -789,15 +859,16 @@ class DB:
         """Сводная статистика для навигации и страницы /stats."""
         counts_row = self._rows(
             "SELECT "
-            "SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END) AS active, "
-            "SUM(CASE WHEN deleted_at IS NULL AND is_archived=0 THEN 1 ELSE 0 END) AS inbox, "
-            "SUM(CASE WHEN deleted_at IS NULL AND is_favorite=1 THEN 1 ELSE 0 END) AS favorites, "
-            "SUM(CASE WHEN deleted_at IS NULL AND is_archived=1 THEN 1 ELSE 0 END) AS archived, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=0 THEN 1 ELSE 0 END) AS active, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=0 AND is_archived=0 THEN 1 ELSE 0 END) AS inbox, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=0 AND is_favorite=1 THEN 1 ELSE 0 END) AS favorites, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=0 AND is_archived=1 THEN 1 ELSE 0 END) AS archived, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=1 THEN 1 ELSE 0 END) AS vault, "
             "SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS trash, "
             "COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN size ELSE 0 END), 0) AS total_size, "
-            "SUM(CASE WHEN deleted_at IS NULL AND (tags IS NULL OR tags='') THEN 1 ELSE 0 END) AS untagged, "
-            "SUM(CASE WHEN deleted_at IS NULL AND COALESCE(size,0) >= 5242880 THEN 1 ELSE 0 END) AS large, "
-            "SUM(CASE WHEN deleted_at IS NULL AND (tg_type IN ('voice','video_note') OR (extracted_text IS NOT NULL AND extracted_text!='')) THEN 1 ELSE 0 END) AS transcribed "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=0 AND (tags IS NULL OR tags='') THEN 1 ELSE 0 END) AS untagged, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=0 AND COALESCE(size,0) >= 5242880 THEN 1 ELSE 0 END) AS large, "
+            "SUM(CASE WHEN deleted_at IS NULL AND is_vault=0 AND (tg_type IN ('voice','video_note') OR (extracted_text IS NOT NULL AND extracted_text!='')) THEN 1 ELSE 0 END) AS transcribed "
             "FROM items WHERE user_id=?",
             (user_id,),
         )[0]

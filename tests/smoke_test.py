@@ -508,6 +508,41 @@ async def run():
         r_exp = await client.get(f"/export.zip?uid=42&sig={exp_sig}")
         assert r_exp.status == 200 and r_exp.content_type == "application/zip" and len(await r_exp.read()) > 50
 
+        # Новые функции v1.2-v2.0: PWA, чанковая загрузка, Сейф под PIN, шаринг подборки, Канбан/Календарь/Граф
+        r_man = await client.get("/manifest.webmanifest")
+        assert r_man.status == 200 and (await r_man.json())["short_name"] == "Копилка"
+        assert (await client.get("/sw.js")).status == 200
+        assert (await client.get("/?view=kanban")).status == 200
+        assert (await client.get("/?view=calendar")).status == 200
+        assert (await client.get("/graph")).status == 200
+
+        # Чанковая загрузка (init -> chunk -> finish)
+        r_ci = await client.post("/api/upload/init", json={"filename": "chunk_demo.txt", "size": 12, "mime": "text/plain"})
+        assert r_ci.status == 200
+        up_id_ch = (await r_ci.json())["upload_id"]
+        assert (await client.post(f"/api/upload/chunk?upload_id={up_id_ch}&offset=0", data=b"hello ")).status == 200
+        assert (await client.post(f"/api/upload/chunk?upload_id={up_id_ch}&offset=6", data=b"world!")).status == 200
+        r_cf = await client.post("/api/upload/finish", json={"upload_id": up_id_ch, "tags": "#чанки"})
+        assert r_cf.status == 200
+        ch_item_id = (await r_cf.json())["id"]
+        assert Path(B.db.get_item(42, ch_item_id)["path"]).read_bytes() == b"hello world!"
+
+        # Шаринг подборки (/api/share-bundle -> /bundle/<token>)
+        r_bun = await client.post("/api/share-bundle", json={"ids": [first_item["id"], ch_item_id], "title": "Тест подборка"})
+        assert r_bun.status == 200
+        bun_url = (await r_bun.json())["url"]
+        assert (await client.get(bun_url)).status == 200
+
+        # Сейф под PIN: скрытие из обычного поиска и разблокировка по PIN
+        assert (await client.post("/api/vault/setup", json={"pin": "2468"})).status == 200
+        assert (await client.post(f"/api/items/{ch_item_id}/action", json={"action": "vault"})).status == 200
+        assert all(i["id"] != ch_item_id for i in B.db.list_items(42, status="active"))
+        assert any(i["id"] == ch_item_id for i in B.db.list_items(42, status="vault"))
+        assert (await client.post("/api/vault/lock")).status == 200
+        assert (await client.post("/api/vault/unlock", json={"pin": "0000"})).status == 403
+        assert (await client.post("/api/vault/unlock", json={"pin": "2468"})).status == 200
+        assert (await client.post(f"/api/items/{ch_item_id}/action", json={"action": "vault"})).status == 200
+
         # JSON API по cookie после входа
         resp_api = await client.get("/api/items?tag=%23учёба")
         assert resp_api.status == 200
